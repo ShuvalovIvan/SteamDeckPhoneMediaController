@@ -101,11 +101,32 @@ ADB_KEY_BACK = "21"
 ADB_KEY_FORWARD = "22"
 
 
+def _unescape_gdbus_string(raw: str, quote: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        ch = match.group(1)
+        if ch in ("\\", "'", '"'):
+            return ch
+        if ch == "n":
+            return "\n"
+        if ch == "t":
+            return "\t"
+        if ch == "r":
+            return "\r"
+        return match.group(0)
+
+    return re.sub(r"\\(.)", _repl, raw)
+
+
+_GDBUS_STR_RE = re.compile(r"'((?:\\.|[^'\\])*)'|\"((?:\\.|[^\"\\])*)\"")
+
+
 def _parse_gdbus_string(output: str) -> Optional[str]:
-    m = re.search(r"'((?:\\'|[^'])*)'", output)
+    m = _GDBUS_STR_RE.search(output)
     if not m:
         return None
-    return m.group(1).replace("\\'", "'")
+    if m.group(1) is not None:
+        return _unescape_gdbus_string(m.group(1), "'")
+    return _unescape_gdbus_string(m.group(2), '"')
 
 
 def _parse_gdbus_bool(output: str) -> Optional[bool]:
@@ -117,7 +138,13 @@ def _parse_gdbus_bool(output: str) -> Optional[bool]:
 
 
 def _parse_gdbus_string_list(output: str) -> List[str]:
-    return [s.replace("\\'", "'") for s in re.findall(r"'((?:\\'|[^'])*)'", output)]
+    items: List[str] = []
+    for m in _GDBUS_STR_RE.finditer(output):
+        if m.group(1) is not None:
+            items.append(_unescape_gdbus_string(m.group(1), "'"))
+        else:
+            items.append(_unescape_gdbus_string(m.group(2), '"'))
+    return items
 
 
 def _parse_gdbus_int64(output: str) -> Optional[int]:
@@ -145,23 +172,22 @@ def _parse_gdbus_metadata_length(output: str) -> Optional[int]:
 
 
 def _parse_gdbus_meta_string(output: str, key: str) -> Optional[str]:
-    m = re.search(rf"'{re.escape(key)}':\s*<'((?:\\'|[^'])*)'>", output)
-    if m:
-        return m.group(1).replace("\\'", "'").strip()
-    m = re.search(rf"'{re.escape(key)}':\s*<\"((?:\\\"|[^\"])*)\">", output)
-    if m:
-        return m.group(1).replace('\\"', '"').strip()
-    return None
+    m = re.search(
+        rf"'{re.escape(key)}':\s*<(?:'((?:\\.|[^'\\])*)'|\"((?:\\.|[^\"\\])*)\")>",
+        output,
+    )
+    if not m:
+        return None
+    if m.group(1) is not None:
+        return _unescape_gdbus_string(m.group(1), "'").strip()
+    return _unescape_gdbus_string(m.group(2), '"').strip()
 
 
 def _parse_gdbus_meta_artist(output: str) -> Optional[str]:
     m = re.search(r"'xesam:artist':\s*<\[(.*?)\]>", output)
     if not m:
         return None
-    inner = m.group(1)
-    items = [s.replace("\\'", "'").strip() for s in re.findall(r"'((?:\\'|[^'])*)'", inner)]
-    if not items:
-        items = [s.replace('\\"', '"').strip() for s in re.findall(r'"((?:\\"|[^"])*)"', inner)]
+    items = [s.strip() for s in _parse_gdbus_string_list(m.group(1))]
     items = [i for i in items if i]
     return ", ".join(items) if items else None
 
@@ -210,6 +236,10 @@ def _sanitize_bindings(raw: Any) -> Dict[str, str]:
     return bindings
 
 
+KDECONNECT_RESTART_BACKOFFS = (1.0, 2.0, 5.0, 10.0, 30.0)
+KDECONNECT_HEALTHY_UPTIME = 60.0
+
+
 class Plugin:
     def __init__(self) -> None:
         self.loop: Optional[asyncio.AbstractEventLoop] = None
@@ -234,6 +264,9 @@ class Plugin:
         self._pre_mute_volume: Optional[int] = None
         self._logs: Deque[Dict[str, str]] = deque(maxlen=MAX_LOG_ENTRIES)
         self._kdeconnect_proc: Optional[asyncio.subprocess.Process] = None
+        self._kdeconnect_monitor_task: Optional[asyncio.Task[None]] = None
+        self._kdeconnect_stderr: Deque[str] = deque(maxlen=20)
+        self._kdeconnect_restart_attempt: int = 0
         self._started_kdeconnect: bool = False
         self._startup_refresh_task: Optional[asyncio.Task[None]] = None
 
@@ -420,6 +453,55 @@ class Plugin:
         )
         return rc == 0 and (_parse_gdbus_bool(out) is True)
 
+    async def _monitor_kdeconnect(self, proc: asyncio.subprocess.Process) -> None:
+        started_at = time.monotonic()
+        try:
+            if proc.stderr is not None:
+                while True:
+                    line = await proc.stderr.readline()
+                    if not line:
+                        break
+                    text = line.decode("utf-8", errors="replace").strip()
+                    if text:
+                        self._kdeconnect_stderr.append(text[:200])
+            rc = await proc.wait()
+        except asyncio.CancelledError:
+            return
+
+        if not self.enabled or not self._started_kdeconnect or self._kdeconnect_proc is not proc:
+            return
+
+        self._kdeconnect_proc = None
+        self._started_kdeconnect = False
+        self.kdeconnect_running = False
+        self._cached_mpris_svc = None
+
+        if time.monotonic() - started_at >= KDECONNECT_HEALTHY_UPTIME:
+            self._kdeconnect_restart_attempt = 0
+
+        idx = min(self._kdeconnect_restart_attempt, len(KDECONNECT_RESTART_BACKOFFS) - 1)
+        delay = KDECONNECT_RESTART_BACKOFFS[idx]
+        self._kdeconnect_restart_attempt += 1
+
+        last_err = self._kdeconnect_stderr[-1] if self._kdeconnect_stderr else ""
+        detail = f": {last_err}" if last_err else ""
+        await self._log(
+            "warn",
+            f"kdeconnectd exited (code {rc}){detail}; restarting in {delay:.0f}s",
+        )
+
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+
+        if not self.enabled:
+            return
+
+        await self._start_kdeconnect()
+        await self._refresh_status()
+        await self._emit_state()
+
     async def _start_kdeconnect(self) -> None:
         if await self._is_kdeconnect_on_bus():
             self.kdeconnect_running = True
@@ -431,6 +513,13 @@ class Plugin:
             self.kdeconnect_running = True
             return
 
+        if self._kdeconnect_monitor_task and not self._kdeconnect_monitor_task.done():
+            current = asyncio.current_task()
+            if self._kdeconnect_monitor_task is not current:
+                self._kdeconnect_monitor_task.cancel()
+            self._kdeconnect_monitor_task = None
+
+        self._kdeconnect_stderr.clear()
         try:
             env = self._user_env()
             proc = await asyncio.create_subprocess_exec(
@@ -445,6 +534,8 @@ class Plugin:
             self._started_kdeconnect = True
             self.kdeconnect_running = True
             self._add_log("info", f"Started kdeconnectd (PID {proc.pid})")
+            loop = self.loop or asyncio.get_running_loop()
+            self._kdeconnect_monitor_task = loop.create_task(self._monitor_kdeconnect(proc))
         except Exception as exc:
             self.kdeconnect_running = False
             self._add_log("error", f"Failed to start kdeconnectd: {exc}")
@@ -454,10 +545,20 @@ class Plugin:
             self._startup_refresh_task.cancel()
             self._startup_refresh_task = None
 
+        if self._kdeconnect_monitor_task and not self._kdeconnect_monitor_task.done():
+            self._kdeconnect_monitor_task.cancel()
+            try:
+                await self._kdeconnect_monitor_task
+            except asyncio.CancelledError:
+                pass
+        self._kdeconnect_monitor_task = None
+        self._kdeconnect_restart_attempt = 0
+
         self._cached_mpris_svc = None
 
         if self._started_kdeconnect and self._kdeconnect_proc:
             proc = self._kdeconnect_proc
+            self._started_kdeconnect = False
             if proc.returncode is None:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
@@ -477,7 +578,6 @@ class Plugin:
                         pass
                 self._add_log("info", f"Stopped kdeconnectd (PID {proc.pid})")
             self._kdeconnect_proc = None
-            self._started_kdeconnect = False
         self.kdeconnect_running = await self._is_kdeconnect_on_bus()
 
     async def _list_paired_phones(self) -> List[Dict[str, Any]]:
@@ -544,7 +644,8 @@ class Plugin:
             svcs.remove(self._cached_mpris_svc)
             svcs.insert(0, self._cached_mpris_svc)
 
-        fallback_candidate: Optional[Tuple[str, str, Optional[str]]] = None
+        matches: List[Tuple[str, str, str]] = []
+        fallback_candidates: List[Tuple[str, str, str]] = []
         for svc in svcs:
             rc, out, _ = await self._gdbus_call(
                 svc, MPRIS_PATH, f"{PROPS_IFACE}.Get", [MPRIS_ROOT_IFACE, "Identity"], timeout=2.0
@@ -553,19 +654,37 @@ class Plugin:
                 continue
             identity = _parse_gdbus_string(out) or ""
             player = identity.rsplit(" - ", 1)[0] if " - " in identity else identity
+            matched_phone: Optional[str] = None
             for name in phone_names:
                 if identity.endswith(f" - {name}") or identity == name:
+                    matched_phone = name
+                    break
+            if matched_phone is not None:
+                matches.append((svc, matched_phone, player))
+            elif len(phone_names) == 0:
+                fallback_candidates.append((svc, identity, player))
+
+        candidates = matches or fallback_candidates
+        if not candidates:
+            self._cached_mpris_svc = None
+            return None, None, None
+
+        if len(candidates) > 1:
+            for svc, phone, player in candidates:
+                rc_s, out_s, _ = await self._gdbus_call(
+                    svc,
+                    MPRIS_PATH,
+                    f"{PROPS_IFACE}.Get",
+                    [MPRIS_PLAYER_IFACE, "PlaybackStatus"],
+                    timeout=2.0,
+                )
+                if rc_s == 0 and _parse_gdbus_string(out_s) == "Playing":
                     self._cached_mpris_svc = svc
-                    return svc, name, player
-            if fallback_candidate is None and len(phone_names) == 0:
-                fallback_candidate = (svc, identity, player)
+                    return svc, phone, player
 
-        if fallback_candidate:
-            self._cached_mpris_svc = fallback_candidate[0]
-            return fallback_candidate
-
-        self._cached_mpris_svc = None
-        return None, None, None
+        chosen = candidates[0]
+        self._cached_mpris_svc = chosen[0]
+        return chosen
 
     async def _get_mpris_volume(self, svc: str) -> Optional[int]:
         rc, out, _ = await self._gdbus_call(
@@ -687,8 +806,14 @@ class Plugin:
             return
         self.title = _parse_gdbus_meta_string(out_m, "xesam:title") or None
         self.artist = _parse_gdbus_meta_artist(out_m)
-        status_m = re.search(r"'PlaybackStatus':\s*<'([^']+)'>", out_m)
-        self.playback_status = status_m.group(1) if status_m else "Unknown"
+        status_m = re.search(
+            r"'PlaybackStatus':\s*<(?:'([^']*)'|\"([^\"]*)\")>", out_m
+        )
+        self.playback_status = (
+            (status_m.group(1) if status_m.group(1) is not None else status_m.group(2))
+            if status_m
+            else "Unknown"
+        )
         pos_m = re.search(r"'Position':\s*<int64\s+(-?\d+)>", out_m)
         self.position_seconds = max(0.0, int(pos_m.group(1)) / 1_000_000.0) if pos_m else 0.0
         length_us = _parse_gdbus_metadata_length(out_m)
@@ -703,9 +828,9 @@ class Plugin:
 
     async def _refresh_status(self) -> None:
         self.adb_available = self._find_adb() is not None
-        self.adb_device = await self._get_adb_device() if self.adb_available else None
 
         if not self.enabled:
+            self.adb_device = None
             self.kdeconnect_running = await self._is_kdeconnect_on_bus()
             self.phone_status = "Off"
             self.phone_name = None
@@ -714,17 +839,14 @@ class Plugin:
             self._clear_media_state()
             return
 
+        self.adb_device = await self._get_adb_device() if self.adb_available else None
+
         on_bus = await self._is_kdeconnect_on_bus()
         self.kdeconnect_running = on_bus
         if not on_bus:
             if self._kdeconnect_proc and self._kdeconnect_proc.returncode is not None:
-                stderr_text = ""
-                if self._kdeconnect_proc.stderr:
-                    raw = await self._kdeconnect_proc.stderr.read()
-                    stderr_text = raw.decode("utf-8", errors="replace").strip()
-                if stderr_text:
-                    short = stderr_text.splitlines()[-1][:140]
-                    self._add_log("error", f"kdeconnectd exited: {short}")
+                if self._kdeconnect_stderr:
+                    self._add_log("error", f"kdeconnectd exited: {self._kdeconnect_stderr[-1][:140]}")
                 self._kdeconnect_proc = None
                 self._started_kdeconnect = False
             self.phone_status = "KDE Connect unavailable"
@@ -1222,7 +1344,7 @@ class Plugin:
         self.loop = asyncio.get_running_loop()
         self._load_settings()
         self.adb_available = self._find_adb() is not None
-        self.adb_device = await self._get_adb_device() if self.adb_available else None
+        self.adb_device = None
         self._add_log("info", "Plugin loaded")
         if self.enabled:
             await self._start_kdeconnect()

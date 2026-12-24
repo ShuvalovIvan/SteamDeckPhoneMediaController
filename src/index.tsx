@@ -28,7 +28,17 @@ import {
   FaVolumeUp,
 } from "react-icons/fa";
 
-import { BackButtonListener } from "./controllerListener";
+import { BackButtonListener, ListenerStatus } from "./controllerListener";
+
+let currentListenerStatus: ListenerStatus = "idle";
+const listenerStatusSubscribers = new Set<(status: ListenerStatus) => void>();
+
+function publishListenerStatus(status: ListenerStatus): void {
+  currentListenerStatus = status;
+  for (const cb of listenerStatusSubscribers) {
+    cb(status);
+  }
+}
 
 type ActionKey =
   | "back"
@@ -207,10 +217,20 @@ function formatTime(totalSeconds: number): string {
 
 function Content() {
   const [state, setState] = useState<PluginState>(DEFAULT_STATE);
+  const [buttonStatus, setButtonStatus] = useState<ListenerStatus>(currentListenerStatus);
   const [showKeybinds, setShowKeybinds] = useState(false);
   const [displayPos, setDisplayPos] = useState(0);
   const seekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrubbingUntilRef = useRef(0);
+
+  useEffect(() => {
+    const onBtnStatus = (status: ListenerStatus) => setButtonStatus(status);
+    listenerStatusSubscribers.add(onBtnStatus);
+    setButtonStatus(currentListenerStatus);
+    return () => {
+      listenerStatusSubscribers.delete(onBtnStatus);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -300,9 +320,13 @@ function Content() {
     ? `Ready (${state.adbDevice})`
     : "No device";
 
-  const statusDetail = state.enabled
+  const baseDetail = state.enabled
     ? `KDE Connect: ${state.kdeconnectRunning ? "On" : "Off"} · ADB: ${adbText}`
     : bindingSummary(state.bindings);
+  const statusDetail =
+    state.enabled && buttonStatus === "unavailable"
+      ? `${baseDetail} · Back buttons unavailable`
+      : baseDetail;
 
   const latencyWarning = hasSeekLatencyConflict(state.bindings);
   const volumeLabel =
@@ -584,11 +608,21 @@ export default definePlugin(() => {
     },
     (level, msg) => {
       void logFrontendEvent(level, msg);
+    },
+    {
+      onStatusChange: (status) => {
+        publishListenerStatus(status);
+      },
     }
   );
 
+  let lastEnabled: boolean | null = null;
   const syncFromSnapshot = (snapshot: PluginState) => {
     listener.setBoundTriggers(triggersFromBindings(snapshot.bindings));
+    if (snapshot.enabled === lastEnabled) {
+      return;
+    }
+    lastEnabled = snapshot.enabled;
     if (snapshot.enabled) {
       void listener.start();
     } else {
@@ -610,6 +644,7 @@ export default definePlugin(() => {
     icon: <FaMobileAlt />,
     onDismount() {
       removeEventListener("pmc_state", onState);
+      publishListenerStatus("idle");
       void listener.stop();
     },
   };
