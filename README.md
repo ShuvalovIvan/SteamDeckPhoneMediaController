@@ -2,6 +2,14 @@
 
 A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for Steam Deck that controls media on a paired Android phone directly in Game Mode using the Steam Deck's back grip buttons and an integrated Quick Access Menu panel.
 
+## Screenshots
+
+![Phone Media Controller panel in Game Mode](assets/panel.jpg)
+
+| Keybinds | Live Log |
+| :---: | :---: |
+| ![Customizable keybinds](assets/keybinds.jpg) | ![Live event log](assets/log.jpg) |
+
 ## Features
 
 - **Event-driven back buttons (no polling):** Uses Steam's `SteamInputManager.StartControllerStateFlow` and `RegisterForNotifyButtonStateChanged` notifications (dynamically located from Steam's loaded JS chunks — no hardcoded chunk hash).

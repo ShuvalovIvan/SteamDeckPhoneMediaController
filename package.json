@@ -1,7 +1,7 @@
 {
   "name": "phone-media-controller",
   "version": "0.1.0",
-  "description": "Decky Loader plugin to control paired Android phone media in Game Mode using L4, R4, and R5.",
+  "description": "Decky Loader plugin to control Android phone media from Steam Deck back buttons in Game Mode, using KDE Connect MPRIS with ADB keyevent fallback.",
   "type": "module",
   "scripts": {
     "build": "rollup -c",
@@ -10,21 +10,24 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/SteamDeckHomebrew/decky-plugin-template.git"
+    "url": "git+https://github.com/ShuvalovIvan/SteamDeckPhoneMediaController.git"
   },
   "keywords": [
     "decky",
-    "plugin",
-    "plugin-template",
+    "decky-plugin",
+    "decky-loader",
     "steam-deck",
-    "deck"
+    "kde-connect",
+    "media-controller",
+    "mpris",
+    "adb"
   ],
-  "author": "You <you@you.tld>",
+  "author": "Ivan Shuvalov",
   "license": "BSD-3-Clause",
   "bugs": {
-    "url": "https://github.com/SteamDeckHomebrew/decky-plugin-template/issues"
+    "url": "https://github.com/ShuvalovIvan/SteamDeckPhoneMediaController/issues"
   },
-  "homepage": "https://github.com/SteamDeckHomebrew/decky-plugin-template#readme",
+  "homepage": "https://github.com/ShuvalovIvan/SteamDeckPhoneMediaController#readme",
   "devDependencies": {
     "@decky/rollup": "^1.0.2",
     "@decky/ui": "^4.11.0",

@@ -1,11 +1,11 @@
 {
   "name": "Phone Media Controller",
-  "author": "Ivan S",
+  "author": "Ivan Shuvalov",
   "flags": [],
   "api_version": 1,
   "publish": {
     "tags": ["media", "kdeconnect", "controller"],
     "description": "Control paired Android phone media in Game Mode using customizable Steam Deck back-button gestures and an in-panel player via KDE Connect MPRIS with ADB keyevent fallback.",
-    "image": "https://opengraph.githubassets.com/1/SteamDeckHomebrew/PluginLoader"
+    "image": "https://raw.githubusercontent.com/ShuvalovIvan/SteamDeckPhoneMediaController/main/assets/panel.jpg"
   }
 }
