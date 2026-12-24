@@ -10,6 +10,8 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for S
 | :---: | :---: |
 | ![Customizable keybinds](assets/keybinds.jpg) | ![Live event log](assets/log.jpg) |
 
+**Install:** Download the ZIP from the [latest release](https://github.com/ShuvalovIvan/SteamDeckPhoneMediaController/releases/latest), then in Decky go to **Settings → Developer → Install Plugin from ZIP**.
+
 ## Features
 
 - **Event-driven back buttons (no polling):** Uses Steam's `SteamInputManager.StartControllerStateFlow` and `RegisterForNotifyButtonStateChanged` notifications (dynamically located from Steam's loaded JS chunks — no hardcoded chunk hash).
