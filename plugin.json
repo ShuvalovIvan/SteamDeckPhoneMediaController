@@ -1,11 +1,11 @@
 {
-  "name": "Example Plugin",
-  "author": "John Doe",
-  "flags": ["debug", "_root"],
+  "name": "Phone Media Controller",
+  "author": "Ivan S",
+  "flags": [],
   "api_version": 1,
   "publish": {
-    "tags": ["template", "root"],
-    "description": "Decky example plugin.",
+    "tags": ["media", "kdeconnect", "controller"],
+    "description": "Control paired Android phone media in Game Mode using customizable Steam Deck back-button gestures and an in-panel player via KDE Connect MPRIS with ADB keyevent fallback.",
     "image": "https://opengraph.githubassets.com/1/SteamDeckHomebrew/PluginLoader"
   }
 }
