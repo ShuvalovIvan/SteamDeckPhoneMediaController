@@ -80,6 +80,8 @@ interface PluginState {
   kdeconnectRunning: boolean;
   adbAvailable: boolean;
   adbDevice: string | null;
+  foregroundApp: string | null;
+  isFileManager: boolean;
   logs: LogEntry[];
 }
 
@@ -215,6 +217,8 @@ const DEFAULT_STATE: PluginState = {
   kdeconnectRunning: false,
   adbAvailable: false,
   adbDevice: null,
+  foregroundApp: null,
+  isFileManager: false,
   logs: [],
 };
 
@@ -470,6 +474,7 @@ function Content() {
   const [state, setState] = useState<PluginState>(DEFAULT_STATE);
   const [buttonStatus, setButtonStatus] = useState<ListenerStatus>(currentListenerStatus);
   const [showKeybinds, setShowKeybinds] = useState(false);
+  const [showLog, setShowLog] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [displayPos, setDisplayPos] = useState(0);
   const seekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -595,6 +600,8 @@ function Content() {
   const volumeLabel =
     state.volumePercent !== null ? `Phone volume (${state.volumePercent}%)` : "Phone volume";
   const hasPlayer = state.enabled && state.playerName !== null;
+  const adbControlsOnly = state.enabled && !hasPlayer && Boolean(state.adbDevice);
+  const showControls = hasPlayer || adbControlsOnly;
   const isPlaying = state.playbackStatus === "Playing";
   const timeLabel =
     state.durationSeconds > 0
@@ -632,9 +639,9 @@ function Content() {
         </PanelSectionRow>
       )}
 
-      {hasPlayer && (
+      {showControls && (
         <>
-          {(state.title || state.artist) && (
+          {hasPlayer && (state.title || state.artist) && (
             <PanelSectionRow>
               <div style={{ width: "100%", overflow: "hidden" }}>
                 {state.title && (
@@ -667,7 +674,24 @@ function Content() {
             </PanelSectionRow>
           )}
 
-          {state.durationSeconds > 0 && (
+          {adbControlsOnly && (
+            <PanelSectionRow>
+              <div style={{ width: "100%", fontSize: "11px", opacity: 0.78, lineHeight: 1.35 }}>
+                {state.foregroundApp ? (
+                  <>
+                    <b>{state.foregroundApp}</b>{" "}
+                    {state.isFileManager
+                      ? "(file manager · ADB fallback, no seek bar)"
+                      : "(ADB fallback, no seek bar)"}
+                  </>
+                ) : (
+                  <>ADB fallback (no MPRIS player / seek bar)</>
+                )}
+              </div>
+            </PanelSectionRow>
+          )}
+
+          {hasPlayer && state.durationSeconds > 0 && (
             <PanelSectionRow>
               <SliderField
                 label={timeLabel}
@@ -693,6 +717,7 @@ function Content() {
             >
               <DialogButton
                 style={{ flex: 1, minWidth: "36px", padding: "6px 0" }}
+                disabled={adbControlsOnly}
                 onClick={() => void handleMediaAction("prevTrack")}
               >
                 <FaStepBackward />
@@ -717,6 +742,7 @@ function Content() {
               </DialogButton>
               <DialogButton
                 style={{ flex: 1, minWidth: "36px", padding: "6px 0" }}
+                disabled={adbControlsOnly}
                 onClick={() => void handleMediaAction("nextTrack")}
               >
                 <FaStepForward />
@@ -818,60 +844,72 @@ function Content() {
       )}
 
       <PanelSectionRow>
-        <div
-          style={{
-            width: "100%",
-            display: "flex",
-            flexDirection: "column",
-            gap: "6px",
-          }}
+        <ButtonItem
+          layout="below"
+          onClick={() => setShowLog((prev) => !prev)}
         >
-          <div style={{ fontSize: "12px", opacity: 0.8 }}>Log</div>
-          <div
-            style={{
-              maxHeight: "180px",
-              overflowY: "auto",
-              padding: "6px 8px",
-              borderRadius: "4px",
-              background: "rgba(0, 0, 0, 0.35)",
-              fontFamily: "monospace",
-              fontSize: "11px",
-              lineHeight: 1.35,
-            }}
-          >
-            {state.logs.length === 0 ? (
-              <div style={{ opacity: 0.6 }}>No events yet.</div>
-            ) : (
-              state.logs
-                .slice()
-                .reverse()
-                .map((entry, idx) => (
-                  <div
-                    key={`${entry.ts}-${idx}`}
-                    style={{
-                      color:
-                        entry.level === "error"
-                          ? "#ff7a7a"
-                          : entry.level === "warn"
-                          ? "#ffd166"
-                          : "#dbe4ee",
-                      wordBreak: "break-word",
-                    }}
-                  >
-                    <span style={{ opacity: 0.6 }}>[{entry.ts}]</span> {entry.msg}
-                  </div>
-                ))
-            )}
-          </div>
-        </div>
+          {showLog ? "Hide log" : "Show log"}
+        </ButtonItem>
       </PanelSectionRow>
 
-      {state.logs.length > 0 && (
-        <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => void clearLogs().then(setState)}>
-            Clear log
-          </ButtonItem>
-        </PanelSectionRow>
+      {showLog && (
+        <>
+          <PanelSectionRow>
+            <div
+              style={{
+                width: "100%",
+                display: "flex",
+                flexDirection: "column",
+                gap: "6px",
+              }}
+            >
+              <div
+                style={{
+                  maxHeight: "180px",
+                  overflowY: "auto",
+                  padding: "6px 8px",
+                  borderRadius: "4px",
+                  background: "rgba(0, 0, 0, 0.35)",
+                  fontFamily: "monospace",
+                  fontSize: "11px",
+                  lineHeight: 1.35,
+                }}
+              >
+                {state.logs.length === 0 ? (
+                  <div style={{ opacity: 0.6 }}>No events yet.</div>
+                ) : (
+                  state.logs
+                    .slice()
+                    .reverse()
+                    .map((entry, idx) => (
+                      <div
+                        key={`${entry.ts}-${idx}`}
+                        style={{
+                          color:
+                            entry.level === "error"
+                              ? "#ff7a7a"
+                              : entry.level === "warn"
+                              ? "#ffd166"
+                              : "#dbe4ee",
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        <span style={{ opacity: 0.6 }}>[{entry.ts}]</span> {entry.msg}
+                      </div>
+                    ))
+                )}
+              </div>
+            </div>
+          </PanelSectionRow>
+
+          {state.logs.length > 0 && (
+            <PanelSectionRow>
+              <ButtonItem layout="below" onClick={() => void clearLogs().then(setState)}>
+                Clear log
+              </ButtonItem>
+            </PanelSectionRow>
+          )}
+        </>
       )}
       </PanelSection>
 

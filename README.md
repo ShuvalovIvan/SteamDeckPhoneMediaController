@@ -6,9 +6,9 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for S
 
 ![Phone Media Controller panel in Game Mode](assets/panel.jpg)
 
-| Keybinds | Live Log |
-| :---: | :---: |
-| ![Customizable keybinds](assets/keybinds.jpg) | ![Live event log](assets/log.jpg) |
+| Keybinds | Send to phone | Live Log |
+| :---: | :---: | :---: |
+| ![Customizable keybinds](assets/keybinds.jpg) | ![Send to phone section](assets/send-to-phone.jpg) | ![Live event log](assets/log.jpg) |
 
 **Install:** Download the ZIP from the [latest release](https://github.com/ShuvalovIvan/SteamDeckPhoneMediaController/releases/latest), then in Decky go to **Settings → Developer → Install Plugin from ZIP**.
 

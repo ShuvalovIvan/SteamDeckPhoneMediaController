@@ -102,10 +102,41 @@ MPRIS_ROOT_IFACE = "org.mpris.MediaPlayer2"
 MPRIS_PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
-# Confirmed working ADB keyevents for skip back/forward.
+# Confirmed working ADB keyevents.
 # Do NOT use 89/90 (they only open the seek bar).
 ADB_KEY_BACK = "21"
 ADB_KEY_FORWARD = "22"
+ADB_KEY_PLAY_PAUSE = "85"
+
+KNOWN_ANDROID_APPS: Dict[str, Tuple[str, bool]] = {
+    "com.google.android.apps.nbu.files": ("Google Files", True),
+    "com.sec.android.app.myfiles": ("Samsung My Files", True),
+    "com.mi.android.globalFileexplorer": ("Mi File Manager", True),
+    "com.alphainventor.filemanager": ("File Manager +", True),
+    "nextapp.fx": ("FX File Explorer", True),
+    "com.lonelycatgames.Xplore": ("X-plore", True),
+    "org.videolan.vlc": ("VLC", False),
+    "com.mxtech.videoplayer.ad": ("MX Player", False),
+    "com.mxtech.videoplayer.pro": ("MX Player Pro", False),
+    "com.google.android.apps.photos": ("Google Photos", False),
+    "com.google.android.youtube": ("YouTube", False),
+}
+
+
+def _parse_adb_foreground_app(dumpsys_output: str) -> Tuple[Optional[str], bool]:
+    """Extract friendly foreground app name and whether it looks like a file manager."""
+    m = re.search(r"mCurrentFocus=Window\{[^\}]*\s([A-Za-z0-9._]+)/([A-Za-z0-9._$]+)", dumpsys_output)
+    if not m:
+        m = re.search(r"mFocusedApp=ActivityRecord\{[^\}]*\s([A-Za-z0-9._]+)/([A-Za-z0-9._$]+)", dumpsys_output)
+    if not m:
+        return None, False
+    pkg, activity = m.group(1), m.group(2)
+    if pkg in KNOWN_ANDROID_APPS:
+        return KNOWN_ANDROID_APPS[pkg]
+    low = f"{pkg} {activity}".lower()
+    is_fm = any(tok in low for tok in ("filemanager", "filepreview", "myfiles", "files", "explorer"))
+    label = pkg.rsplit(".", 1)[-1].replace("_", " ").title()
+    return label, is_fm
 
 
 def _unescape_gdbus_string(raw: str, quote: str) -> str:
@@ -267,6 +298,8 @@ class Plugin:
         self.kdeconnect_running: bool = False
         self.adb_available: bool = False
         self.adb_device: Optional[str] = None
+        self.foreground_app: Optional[str] = None
+        self.is_file_manager: bool = False
 
         self._pre_mute_volume: Optional[int] = None
         self._logs: Deque[Dict[str, str]] = deque(maxlen=MAX_LOG_ENTRIES)
@@ -344,6 +377,8 @@ class Plugin:
             "kdeconnectRunning": self.kdeconnect_running,
             "adbAvailable": self.adb_available,
             "adbDevice": self.adb_device,
+            "foregroundApp": self.foreground_app,
+            "isFileManager": self.is_file_manager,
             "logs": list(self._logs),
         }
 
@@ -914,11 +949,27 @@ class Plugin:
             if v >= 0:
                 self.volume_percent = max(0, min(100, round(v * 100)))
 
+    async def _get_adb_foreground_app(self) -> Tuple[Optional[str], bool]:
+        adb = self._find_adb()
+        serial = self.adb_device
+        if not adb or not serial:
+            return None, False
+        rc, out, _ = await self._run_cmd(
+            [adb, "-s", serial, "shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"],
+            timeout=3.0,
+            use_user_env=True,
+        )
+        if rc != 0:
+            return None, False
+        return _parse_adb_foreground_app(out)
+
     async def _refresh_status(self) -> None:
         self.adb_available = self._find_adb() is not None
 
         if not self.enabled:
             self.adb_device = None
+            self.foreground_app = None
+            self.is_file_manager = False
             self.kdeconnect_running = await self._is_kdeconnect_on_bus()
             self.phone_status = "Off"
             self.phone_name = None
@@ -937,7 +988,12 @@ class Plugin:
                     self._add_log("error", f"kdeconnectd exited: {self._kdeconnect_stderr[-1][:140]}")
                 self._kdeconnect_proc = None
                 self._started_kdeconnect = False
-            if await self._is_other_kdeconnect_running():
+            self.foreground_app, self.is_file_manager = (
+                await self._get_adb_foreground_app() if self.adb_device else (None, False)
+            )
+            if self.foreground_app:
+                self.phone_status = f"{self.foreground_app} (ADB)"
+            elif await self._is_other_kdeconnect_running():
                 self.phone_status = "KDE Connect busy (other session — tap Reconnect)"
             else:
                 self.phone_status = "KDE Connect unavailable (tap Reconnect)"
@@ -954,24 +1010,36 @@ class Plugin:
         if svc:
             self.phone_name = mpris_phone
             self.player_name = player
+            self.foreground_app = player
+            self.is_file_manager = False
             self.phone_status = f"Connected: {mpris_phone} ({player})"
             await self._refresh_media_state(svc)
         elif reachable:
             self.phone_name = reachable[0]["name"]
             self.player_name = None
-            self.phone_status = f"Reachable: {reachable[0]['name']} (no player)"
+            self.foreground_app, self.is_file_manager = (
+                await self._get_adb_foreground_app() if self.adb_device else (None, False)
+            )
+            if self.foreground_app:
+                self.phone_status = f"{reachable[0]['name']} · {self.foreground_app} (ADB)"
+            else:
+                self.phone_status = f"Reachable: {reachable[0]['name']} (no player)"
             self._clear_media_state()
             info = await self._get_adb_volume()
             self.volume_percent = round((info[0] / info[1]) * 100) if info and info[1] > 0 else None
         elif phones:
             self.phone_name = phones[0]["name"]
             self.player_name = None
+            self.foreground_app = None
+            self.is_file_manager = False
             self.phone_status = f"Unreachable: {phones[0]['name']}"
             self._clear_media_state()
             self.volume_percent = None
         else:
             self.phone_name = None
             self.player_name = None
+            self.foreground_app = None
+            self.is_file_manager = False
             self.phone_status = "No paired phone found"
             self._clear_media_state()
             self.volume_percent = None
@@ -992,12 +1060,18 @@ class Plugin:
     async def _try_adb_seek(self, steps: int) -> bool:
         adb = self._find_adb()
         if not adb:
-            await self._log("warn", "ADB fallback unavailable (adb not installed)")
+            await self._log(
+                "warn",
+                "ADB fallback not installed (optional: fixes seek in apps without MPRIS support)",
+            )
             return False
 
         serial = await self._get_adb_device()
         if not serial:
-            await self._log("warn", "ADB fallback unavailable (no authorized device)")
+            await self._log(
+                "warn",
+                "ADB fallback not connected (connect via Wireless Debugging + Reconnect to fix seek in apps without MPRIS)",
+            )
             return False
 
         keyevent = ADB_KEY_FORWARD if steps > 0 else ADB_KEY_BACK
@@ -1230,11 +1304,43 @@ class Plugin:
             else:
                 await self._log("warn", "Mute/Unmute failed (no MPRIS/ADB)")
 
+    async def _try_adb_keyevent(self, keyevent: str, label: str) -> bool:
+        adb = self._find_adb()
+        if not adb:
+            await self._log(
+                "warn",
+                f"ADB fallback not installed for {label} (optional: fixes apps like file managers without MPRIS)",
+            )
+            return False
+
+        serial = await self._get_adb_device()
+        if not serial:
+            await self._log(
+                "warn",
+                f"ADB fallback not connected for {label} (connect via Wireless Debugging + Reconnect to fix apps like file managers)",
+            )
+            return False
+
+        rc, _, err = await self._run_cmd(
+            [adb, "-s", serial, "shell", "input", "keyevent", keyevent],
+            timeout=3.0,
+            use_user_env=True,
+        )
+        if rc != 0:
+            await self._log("error", f"ADB keyevent {keyevent} failed: {err or f'exit {rc}'}")
+            return False
+        await self._log("info", f"ADB fallback {label}: keyevent {keyevent}")
+        return True
+
     async def _execute_simple_mpris(self, method: str, label: str) -> None:
         async with self._command_lock:
             svc, phone, player = await self._find_phone_mpris()
             if not svc:
-                await self._log("warn", f"No phone MPRIS player for {label}")
+                if method == "PlayPause":
+                    await self._log("warn", "No phone MPRIS player for PlayPause, trying ADB")
+                    await self._try_adb_keyevent(ADB_KEY_PLAY_PAUSE, "PlayPause")
+                else:
+                    await self._log("warn", f"No phone MPRIS player for {label}")
                 return
             rc, _, err = await self._gdbus_call(
                 svc,
@@ -1244,6 +1350,11 @@ class Plugin:
             )
             if rc == 0:
                 await self._log("info", f"MPRIS {label} ({phone} / {player})")
+            elif method == "PlayPause":
+                await self._log(
+                    "warn", f"MPRIS PlayPause failed ({err or f'exit {rc}'}), trying ADB"
+                )
+                await self._try_adb_keyevent(ADB_KEY_PLAY_PAUSE, "PlayPause")
             else:
                 await self._log("error", f"MPRIS {label} failed: {err or f'exit {rc}'}")
 

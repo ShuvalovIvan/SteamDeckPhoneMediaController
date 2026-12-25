@@ -52,6 +52,16 @@ def test_gdbus_parsers():
     )
     assert m._parse_gdbus_meta_string(meta, "xesam:title") == "Ivan's Video"
     assert m._parse_gdbus_meta_artist(meta) == "Bob's Band, Guest"
+
+    # ADB foreground app / file-manager detection
+    app, is_fm = m._parse_adb_foreground_app(
+        "mCurrentFocus=Window{600d171 u0 com.google.android.apps.nbu.files/com.google.android.apps.nbu.files.documentbrowser.filepreview.FilePreviewActivity}"
+    )
+    assert (app, is_fm) == ("Google Files", True), (app, is_fm)
+    app2, is_fm2 = m._parse_adb_foreground_app(
+        "mFocusedApp=ActivityRecord{123 u0 org.videolan.vlc/.gui.video.VideoPlayerActivity t1}"
+    )
+    assert (app2, is_fm2) == ("VLC", False), (app2, is_fm2)
     print("TEST_2_GDBUS_PARSERS_PASSED")
 
 
@@ -107,6 +117,27 @@ async def test_prefer_playing_and_no_adb_when_disabled():
     assert phone == "Ivan's Pixel"
     assert player == "YouTube"
     print("TEST_6_PREFER_PLAYING_PASSED")
+
+    # PlayPause falls back to ADB keyevent 85 when no MPRIS player is present
+    assert m.ADB_KEY_PLAY_PAUSE == "85"
+    ran_cmds = []
+
+    async def no_mpris(phones=None):
+        return (None, None, None)
+
+    async def online_adb():
+        return "SER1"
+
+    async def fake_run(args, timeout=4.0, use_user_env=True):
+        ran_cmds.append(args)
+        return (0, "", "")
+
+    p._find_phone_mpris = no_mpris
+    p._get_adb_device = online_adb
+    p._run_cmd = fake_run
+    await p._execute_simple_mpris("PlayPause", "PlayPause")
+    assert ran_cmds == [["/usr/bin/adb", "-s", "SER1", "shell", "input", "keyevent", "85"]], ran_cmds
+    print("TEST_PLAY_PAUSE_ADB_FALLBACK_PASSED")
 
 
 if __name__ == "__main__":
