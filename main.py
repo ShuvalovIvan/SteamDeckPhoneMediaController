@@ -5,7 +5,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import sys
 import time
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -16,6 +15,7 @@ _PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if _PLUGIN_DIR not in sys.path:
     sys.path.insert(0, _PLUGIN_DIR)
 
+from kdeconnect_session import KDEConnectSession, KDEConnectSessionResolver
 from send_to_phone import SendToPhoneManager
 
 SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
@@ -303,12 +303,8 @@ class Plugin:
 
         self._pre_mute_volume: Optional[int] = None
         self._logs: Deque[Dict[str, str]] = deque(maxlen=MAX_LOG_ENTRIES)
-        self._kdeconnect_proc: Optional[asyncio.subprocess.Process] = None
-        self._kdeconnect_monitor_task: Optional[asyncio.Task[None]] = None
-        self._kdeconnect_stderr: Deque[str] = deque(maxlen=20)
-        self._kdeconnect_restart_attempt: int = 0
-        self._started_kdeconnect: bool = False
         self._startup_refresh_task: Optional[asyncio.Task[None]] = None
+        self._re_resolving: bool = False
 
         self._pending_seek_steps: int = 0
         self._first_pending_ts: Optional[float] = None
@@ -317,8 +313,14 @@ class Plugin:
 
         self._cached_mpris_svc: Optional[str] = None
         self._seek_noop_players: set[str] = set()
+        user_home = decky.DECKY_USER_HOME or os.environ.get("HOME", "/home/deck")
+        self.kc_session = KDEConnectSessionResolver(
+            user_home=user_home,
+            log=self._log,
+            on_session_changed=self._on_kdeconnect_session_changed,
+        )
         self.sender = SendToPhoneManager(
-            user_home=decky.DECKY_USER_HOME or os.environ.get("HOME", "/home/deck"),
+            user_home=user_home,
             find_adb=self._find_adb,
             get_adb_device=self._get_adb_device,
             list_paired_phones=self._list_paired_phones,
@@ -328,6 +330,17 @@ class Plugin:
             log=self._log,
             emit_send_state=self._emit_send_state,
         )
+
+    async def _on_kdeconnect_session_changed(
+        self,
+        _old: Optional[KDEConnectSession],
+        new: Optional[KDEConnectSession],
+    ) -> None:
+        self._cached_mpris_svc = None
+        self._seek_noop_players.clear()
+        self._clear_media_state()
+        self.kdeconnect_running = new is not None
+        await self._emit_state()
 
     async def _emit_send_state(self, state: Dict[str, Any]) -> None:
         try:
@@ -349,14 +362,7 @@ class Plugin:
         return None
 
     def _user_env(self) -> Dict[str, str]:
-        uid = os.getuid()
-        runtime_dir = f"/run/user/{uid}"
-        env = dict(os.environ)
-        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime_dir}/bus"
-        env["XDG_RUNTIME_DIR"] = runtime_dir
-        env["QT_QPA_PLATFORM"] = "offscreen"
-        env["HOME"] = decky.DECKY_USER_HOME or env.get("HOME", "/home/deck")
-        return env
+        return self.kc_session.build_env(os.environ)
 
     def _snapshot(self) -> Dict[str, Any]:
         return {
@@ -375,6 +381,7 @@ class Plugin:
             "durationSeconds": round(self.duration_seconds, 1),
             "canSeek": self.can_seek,
             "kdeconnectRunning": self.kdeconnect_running,
+            "kdeconnectSession": self.kc_session.session_label(),
             "adbAvailable": self.adb_available,
             "adbDevice": self.adb_device,
             "foregroundApp": self.foreground_app,
@@ -493,7 +500,19 @@ class Plugin:
         if args:
             cmd.append("--")
             cmd.extend(args)
-        return await self._run_cmd(cmd, timeout=timeout)
+        rc, out, err = await self._run_cmd(cmd, timeout=timeout)
+        if (
+            rc != 0
+            and self.enabled
+            and not self._re_resolving
+            and (dest == KDECONNECT_DEST or dest.startswith(MPRIS_PREFIX))
+        ):
+            self._re_resolving = True
+            try:
+                await self.kc_session.handle_command_failure()
+            finally:
+                self._re_resolving = False
+        return rc, out, err
 
     async def _get_adb_device(self) -> Optional[str]:
         adb = self._find_adb()
@@ -507,12 +526,6 @@ class Plugin:
             if len(parts) >= 2 and parts[1] == "device":
                 return parts[0]
         return None
-
-    async def _is_other_kdeconnect_running(self) -> bool:
-        if await self._is_kdeconnect_on_bus():
-            return False
-        rc, out, _ = await self._run_cmd(["pgrep", "-x", "kdeconnectd"], timeout=2.0, use_user_env=False)
-        return rc == 0 and bool(out.strip())
 
     async def _connect_adb_mdns(self) -> Optional[str]:
         adb = self._find_adb()
@@ -542,18 +555,9 @@ class Plugin:
         if not self.enabled:
             return self._snapshot()
 
-        if not await self._is_kdeconnect_on_bus():
-            if await self._is_other_kdeconnect_running():
-                await self._log(
-                    "info", "Taking over kdeconnectd from another session (port 1716)..."
-                )
-                await self._run_cmd(["pkill", "-x", "kdeconnectd"], timeout=2.5, use_user_env=False)
-                await asyncio.sleep(0.6)
-            await self._start_kdeconnect()
-            await asyncio.sleep(0.8)
-
-        if await self._is_kdeconnect_on_bus():
-            await self._run_cmd(["kdeconnect-cli", "--refresh"], timeout=4.0, use_user_env=True)
+        await self.kc_session.resolve(
+            allow_start=True, force_refresh=True, respect_backoff=False
+        )
 
         adb_dev = await self._connect_adb_mdns()
         if adb_dev:
@@ -576,132 +580,17 @@ class Plugin:
         )
         return rc == 0 and (_parse_gdbus_bool(out) is True)
 
-    async def _monitor_kdeconnect(self, proc: asyncio.subprocess.Process) -> None:
-        started_at = time.monotonic()
-        try:
-            if proc.stderr is not None:
-                while True:
-                    line = await proc.stderr.readline()
-                    if not line:
-                        break
-                    text = line.decode("utf-8", errors="replace").strip()
-                    if text:
-                        self._kdeconnect_stderr.append(text[:200])
-            rc = await proc.wait()
-        except asyncio.CancelledError:
-            return
-
-        if not self.enabled or not self._started_kdeconnect or self._kdeconnect_proc is not proc:
-            return
-
-        self._kdeconnect_proc = None
-        self._started_kdeconnect = False
-        self.kdeconnect_running = False
-        self._cached_mpris_svc = None
-
-        if time.monotonic() - started_at >= KDECONNECT_HEALTHY_UPTIME:
-            self._kdeconnect_restart_attempt = 0
-
-        idx = min(self._kdeconnect_restart_attempt, len(KDECONNECT_RESTART_BACKOFFS) - 1)
-        delay = KDECONNECT_RESTART_BACKOFFS[idx]
-        self._kdeconnect_restart_attempt += 1
-
-        last_err = self._kdeconnect_stderr[-1] if self._kdeconnect_stderr else ""
-        detail = f": {last_err}" if last_err else ""
-        await self._log(
-            "warn",
-            f"kdeconnectd exited (code {rc}){detail}; restarting in {delay:.0f}s",
-        )
-
-        try:
-            await asyncio.sleep(delay)
-        except asyncio.CancelledError:
-            return
-
-        if not self.enabled:
-            return
-
-        await self._start_kdeconnect()
-        await self._refresh_status()
-        await self._emit_state()
-
     async def _start_kdeconnect(self) -> None:
-        if await self._is_kdeconnect_on_bus():
-            self.kdeconnect_running = True
-            self._started_kdeconnect = False
-            self._add_log("info", "KDE Connect already running on user D-Bus")
-            return
-
-        if self._kdeconnect_proc and self._kdeconnect_proc.returncode is None:
-            self.kdeconnect_running = True
-            return
-
-        if self._kdeconnect_monitor_task and not self._kdeconnect_monitor_task.done():
-            current = asyncio.current_task()
-            if self._kdeconnect_monitor_task is not current:
-                self._kdeconnect_monitor_task.cancel()
-            self._kdeconnect_monitor_task = None
-
-        self._kdeconnect_stderr.clear()
-        try:
-            env = self._user_env()
-            proc = await asyncio.create_subprocess_exec(
-                "/usr/bin/kdeconnectd",
-                "--replace",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                start_new_session=True,
-            )
-            self._kdeconnect_proc = proc
-            self._started_kdeconnect = True
-            self.kdeconnect_running = True
-            self._add_log("info", f"Started kdeconnectd (PID {proc.pid})")
-            loop = self.loop or asyncio.get_running_loop()
-            self._kdeconnect_monitor_task = loop.create_task(self._monitor_kdeconnect(proc))
-        except Exception as exc:
-            self.kdeconnect_running = False
-            self._add_log("error", f"Failed to start kdeconnectd: {exc}")
+        sess = await self.kc_session.enable()
+        self.kdeconnect_running = sess is not None
 
     async def _stop_kdeconnect(self) -> None:
         if self._startup_refresh_task and not self._startup_refresh_task.done():
             self._startup_refresh_task.cancel()
             self._startup_refresh_task = None
-
-        if self._kdeconnect_monitor_task and not self._kdeconnect_monitor_task.done():
-            self._kdeconnect_monitor_task.cancel()
-            try:
-                await self._kdeconnect_monitor_task
-            except asyncio.CancelledError:
-                pass
-        self._kdeconnect_monitor_task = None
-        self._kdeconnect_restart_attempt = 0
-
+        await self.kc_session.disable()
         self._cached_mpris_svc = None
-
-        if self._started_kdeconnect and self._kdeconnect_proc:
-            proc = self._kdeconnect_proc
-            self._started_kdeconnect = False
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except Exception:
-                    try:
-                        proc.terminate()
-                    except ProcessLookupError:
-                        pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.5)
-                except asyncio.TimeoutError:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except Exception:
-                        pass
-                self._add_log("info", f"Stopped kdeconnectd (PID {proc.pid})")
-            self._kdeconnect_proc = None
-        self.kdeconnect_running = await self._is_kdeconnect_on_bus()
+        self.kdeconnect_running = False
 
     async def _list_paired_phones(self) -> List[Dict[str, Any]]:
         rc, out, _ = await self._gdbus_call(
@@ -767,8 +656,12 @@ class Plugin:
             svcs.remove(self._cached_mpris_svc)
             svcs.insert(0, self._cached_mpris_svc)
 
+        # Only ever control paired phone devices — never a computer/laptop's media.
+        if not phone_names:
+            self._cached_mpris_svc = None
+            return None, None, None
+
         matches: List[Tuple[str, str, str]] = []
-        fallback_candidates: List[Tuple[str, str, str]] = []
         for svc in svcs:
             rc, out, _ = await self._gdbus_call(
                 svc, MPRIS_PATH, f"{PROPS_IFACE}.Get", [MPRIS_ROOT_IFACE, "Identity"], timeout=2.0
@@ -777,20 +670,16 @@ class Plugin:
                 continue
             identity = _parse_gdbus_string(out) or ""
             player = identity.rsplit(" - ", 1)[0] if " - " in identity else identity
-            matched_phone: Optional[str] = None
             for name in phone_names:
                 if identity.endswith(f" - {name}") or identity == name:
-                    matched_phone = name
+                    matches.append((svc, name, player))
                     break
-            if matched_phone is not None:
-                matches.append((svc, matched_phone, player))
-            elif len(phone_names) == 0:
-                fallback_candidates.append((svc, identity, player))
 
-        candidates = matches or fallback_candidates
-        if not candidates:
+        if not matches:
             self._cached_mpris_svc = None
             return None, None, None
+
+        candidates = matches
 
         if len(candidates) > 1:
             for svc, phone, player in candidates:
@@ -983,18 +872,15 @@ class Plugin:
         on_bus = await self._is_kdeconnect_on_bus()
         self.kdeconnect_running = on_bus
         if not on_bus:
-            if self._kdeconnect_proc and self._kdeconnect_proc.returncode is not None:
-                if self._kdeconnect_stderr:
-                    self._add_log("error", f"kdeconnectd exited: {self._kdeconnect_stderr[-1][:140]}")
-                self._kdeconnect_proc = None
-                self._started_kdeconnect = False
+            await self.kc_session.handle_command_failure()
+            on_bus = await self._is_kdeconnect_on_bus()
+            self.kdeconnect_running = on_bus
+        if not on_bus:
             self.foreground_app, self.is_file_manager = (
                 await self._get_adb_foreground_app() if self.adb_device else (None, False)
             )
             if self.foreground_app:
                 self.phone_status = f"{self.foreground_app} (ADB)"
-            elif await self._is_other_kdeconnect_running():
-                self.phone_status = "KDE Connect busy (other session — tap Reconnect)"
             else:
                 self.phone_status = "KDE Connect unavailable (tap Reconnect)"
             self.phone_name = None

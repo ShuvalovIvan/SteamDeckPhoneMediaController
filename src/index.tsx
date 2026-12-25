@@ -78,6 +78,7 @@ interface PluginState {
   durationSeconds: number;
   canSeek: boolean;
   kdeconnectRunning: boolean;
+  kdeconnectSession: string;
   adbAvailable: boolean;
   adbDevice: string | null;
   foregroundApp: string | null;
@@ -215,6 +216,7 @@ const DEFAULT_STATE: PluginState = {
   durationSeconds: 0,
   canSeek: false,
   kdeconnectRunning: false,
+  kdeconnectSession: "Off",
   adbAvailable: false,
   adbDevice: null,
   foregroundApp: null,
@@ -588,8 +590,9 @@ function Content() {
     ? "Ready"
     : "Not connected";
 
+  const kdeText = state.kdeconnectSession || (state.kdeconnectRunning ? "On" : "Off");
   const baseDetail = state.enabled
-    ? `KDE Connect: ${state.kdeconnectRunning ? "On" : "Off"} · ADB: ${adbText}`
+    ? `KDE: ${kdeText} · ADB: ${adbText}`
     : bindingSummary(state.bindings);
   const statusDetail =
     state.enabled && buttonStatus === "unavailable"

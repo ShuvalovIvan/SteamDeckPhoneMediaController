@@ -90,6 +90,7 @@ phone-media-controller/
 ├── dist/
 │   ├── index.js
 │   └── index.js.map
+├── kdeconnect_session.py
 ├── LICENSE
 ├── main.py
 ├── package.json
