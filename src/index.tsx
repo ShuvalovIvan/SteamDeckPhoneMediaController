@@ -5,7 +5,9 @@ import {
   Field,
   PanelSection,
   PanelSectionRow,
+  ProgressBarWithInfo,
   SliderField,
+  TextField,
   ToggleField,
 } from "@decky/ui";
 import {
@@ -18,11 +20,13 @@ import { useEffect, useRef, useState } from "react";
 import {
   FaBackward,
   FaForward,
+  FaLink,
   FaMobileAlt,
   FaPause,
   FaPlay,
   FaStepBackward,
   FaStepForward,
+  FaSync,
   FaVolumeDown,
   FaVolumeMute,
   FaVolumeUp,
@@ -126,7 +130,49 @@ const ACTION_ROWS: { key: ActionKey; label: string }[] = [
   { key: "prevTrack", label: "Previous track" },
 ];
 
+interface VideoEntry {
+  name: string;
+  relPath: string;
+  path: string;
+  sizeBytes: number;
+  sizeLabel: string;
+  mtime: number;
+  mimeType: string;
+}
+
+interface SendState {
+  videosFolder: string;
+  playAfterSend: boolean;
+  status: string;
+  activeFile: string | null;
+  progressPercent: number | null;
+  transport: string | null;
+  message: string | null;
+  busy: boolean;
+  videos?: VideoEntry[];
+}
+
+const DEFAULT_SEND_STATE: SendState = {
+  videosFolder: "~/Videos",
+  playAfterSend: false,
+  status: "idle",
+  activeFile: null,
+  progressPercent: null,
+  transport: null,
+  message: null,
+  busy: false,
+  videos: [],
+};
+
+const getSendState = callable<[], SendState>("get_send_state");
+const setVideosFolder = callable<[folder: string], SendState>("set_videos_folder");
+const setPlayAfterSend = callable<[enabled: boolean], SendState>("set_play_after_send");
+const sendVideo = callable<[path: string], SendState>("send_video");
+const cancelSendVideo = callable<[], SendState>("cancel_send_video");
+const openCopiedLink = callable<[url: string | null], SendState>("open_copied_link");
+
 const getState = callable<[], PluginState>("get_state");
+const reconnectPhone = callable<[], PluginState>("reconnect_phone");
 const setEnabled = callable<[enabled: boolean], PluginState>("set_enabled");
 const setSkipSeconds = callable<[seconds: number], PluginState>("set_skip_seconds");
 const setVolumeStep = callable<[step: number], PluginState>("set_volume_step");
@@ -215,10 +261,216 @@ function formatTime(totalSeconds: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function SendToPhoneSection() {
+  const [send, setSend] = useState<SendState>(DEFAULT_SEND_STATE);
+  const [folderInput, setFolderInput] = useState("");
+  const [videos, setVideos] = useState<VideoEntry[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    const apply = (snapshot: SendState) => {
+      if (!active) return;
+      setSend(snapshot);
+      if (Array.isArray(snapshot.videos)) {
+        setVideos(snapshot.videos);
+      }
+      setFolderInput((prev) => (prev === "" ? snapshot.videosFolder : prev));
+    };
+
+    void getSendState().then(apply);
+
+    const onSendState = (snapshot: SendState) => {
+      if (!active) return;
+      setSend((prev) => ({
+        ...prev,
+        ...snapshot,
+      }));
+      if (Array.isArray(snapshot.videos)) {
+        setVideos(snapshot.videos);
+      }
+    };
+    addEventListener<[snapshot: SendState]>("pmc_send_state", onSendState);
+
+    return () => {
+      active = false;
+      removeEventListener("pmc_send_state", onSendState);
+    };
+  }, []);
+
+  const refreshVideos = async () => {
+    const next = await getSendState();
+    setSend(next);
+    if (Array.isArray(next.videos)) {
+      setVideos(next.videos);
+    }
+    setFolderInput(next.videosFolder);
+  };
+
+  const applyFolder = async () => {
+    const next = await setVideosFolder(folderInput);
+    setSend(next);
+    if (Array.isArray(next.videos)) {
+      setVideos(next.videos);
+    }
+    setFolderInput(next.videosFolder);
+  };
+
+  const handleTogglePlayAfter = async (checked: boolean) => {
+    const next = await setPlayAfterSend(checked);
+    setSend(next);
+  };
+
+  const handleOpenLink = async () => {
+    let clip: string | null = null;
+    try {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        clip = await navigator.clipboard.readText();
+      }
+    } catch {
+      // Backend will fall back to X11 GTK clipboard if CEF focus blocks readText.
+      clip = null;
+    }
+    const next = await openCopiedLink(clip);
+    setSend(next);
+  };
+
+  const handleSend = async (path: string) => {
+    const next = await sendVideo(path);
+    setSend(next);
+  };
+
+  const handleCancel = async () => {
+    const next = await cancelSendVideo();
+    setSend(next);
+  };
+
+  return (
+    <PanelSection title="Send to phone">
+      <PanelSectionRow>
+        <ButtonItem layout="below" onClick={() => void handleOpenLink()}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}>
+            <FaLink />
+            <span>Open copied link on phone</span>
+          </div>
+        </ButtonItem>
+      </PanelSectionRow>
+
+      <PanelSectionRow>
+        <ToggleField
+          label="Play after sending"
+          checked={send.playAfterSend}
+          onChange={handleTogglePlayAfter}
+        />
+      </PanelSectionRow>
+
+      <PanelSectionRow>
+        <TextField
+          label="Videos folder"
+          value={folderInput}
+          onChange={(e) => setFolderInput(e.target.value)}
+        />
+      </PanelSectionRow>
+
+      <PanelSectionRow>
+        <div style={{ width: "100%", display: "flex", gap: "6px" }}>
+          <DialogButton style={{ flex: 1 }} onClick={() => void applyFolder()}>
+            Save folder
+          </DialogButton>
+          <DialogButton
+            style={{ minWidth: "44px", padding: "4px 8px" }}
+            onClick={() => void refreshVideos()}
+          >
+            <FaSync />
+          </DialogButton>
+        </div>
+      </PanelSectionRow>
+
+      {send.busy && (
+        <>
+          <PanelSectionRow>
+            <ProgressBarWithInfo
+              nProgress={send.progressPercent ?? 0}
+              indeterminate={send.progressPercent === null}
+              sOperationText={send.message ?? `Sending ${send.activeFile ?? "file"}...`}
+              sTimeRemaining={
+                send.progressPercent !== null ? `${send.progressPercent}%` : undefined
+              }
+            />
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={() => void handleCancel()}>
+              Cancel transfer
+            </ButtonItem>
+          </PanelSectionRow>
+        </>
+      )}
+
+      {!send.busy && send.message && (
+        <PanelSectionRow>
+          <div
+            style={{
+              fontSize: "11px",
+              lineHeight: 1.35,
+              color:
+                send.status === "error"
+                  ? "#ff7a7a"
+                  : send.status === "cancelled"
+                  ? "#ffd166"
+                  : "#9ae6b4",
+              wordBreak: "break-word",
+            }}
+          >
+            {send.message}
+          </div>
+        </PanelSectionRow>
+      )}
+
+      {videos.length === 0 ? (
+        <PanelSectionRow>
+          <div style={{ fontSize: "11px", opacity: 0.7 }}>
+            No video files found in {send.videosFolder}.
+          </div>
+        </PanelSectionRow>
+      ) : (
+        videos.map((v) => (
+          <PanelSectionRow key={v.path}>
+            <Field
+              label={
+                <span
+                  style={{
+                    fontSize: "12px",
+                    display: "inline-block",
+                    maxWidth: "175px",
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {v.name}
+                </span>
+              }
+              description={`${v.sizeLabel} · ${v.mimeType}`}
+            >
+              <DialogButton
+                style={{ minWidth: "56px", padding: "4px 10px" }}
+                disabled={send.busy}
+                onClick={() => void handleSend(v.path)}
+              >
+                Send
+              </DialogButton>
+            </Field>
+          </PanelSectionRow>
+        ))
+      )}
+    </PanelSection>
+  );
+}
+
 function Content() {
   const [state, setState] = useState<PluginState>(DEFAULT_STATE);
   const [buttonStatus, setButtonStatus] = useState<ListenerStatus>(currentListenerStatus);
   const [showKeybinds, setShowKeybinds] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [displayPos, setDisplayPos] = useState(0);
   const seekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrubbingUntilRef = useRef(0);
@@ -314,11 +566,22 @@ function Content() {
     }, 180);
   };
 
+  const handleReconnect = async () => {
+    setReconnecting(true);
+    try {
+      const next = await reconnectPhone();
+      setState(next);
+      setDisplayPos(next.positionSeconds);
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
   const adbText = !state.adbAvailable
     ? "Not installed"
     : state.adbDevice
-    ? `Ready (${state.adbDevice})`
-    : "No device";
+    ? "Ready"
+    : "Not connected";
 
   const baseDetail = state.enabled
     ? `KDE Connect: ${state.kdeconnectRunning ? "On" : "Off"} · ADB: ${adbText}`
@@ -339,7 +602,8 @@ function Content() {
       : formatTime(displayPos);
 
   return (
-    <PanelSection title="Phone Media Controller">
+    <>
+      <PanelSection title="Phone Media Controller">
       <PanelSectionRow>
         <ToggleField
           label="Enabled"
@@ -355,6 +619,18 @@ function Content() {
           </span>
         </Field>
       </PanelSectionRow>
+
+      {state.enabled && (
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={reconnecting}
+            onClick={() => void handleReconnect()}
+          >
+            {reconnecting ? "Reconnecting..." : "Reconnect phone (KDE / ADB)"}
+          </ButtonItem>
+        </PanelSectionRow>
+      )}
 
       {hasPlayer && (
         <>
@@ -597,7 +873,10 @@ function Content() {
           </ButtonItem>
         </PanelSectionRow>
       )}
-    </PanelSection>
+      </PanelSection>
+
+      <SendToPhoneSection />
+    </>
   );
 }
 

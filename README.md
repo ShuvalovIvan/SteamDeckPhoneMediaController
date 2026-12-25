@@ -22,6 +22,7 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for S
   - Falls back to ADB keyevents `21` (back) and `22` (forward) if MPRIS seeking fails or `CanSeek` is false. Keyevents `89` and `90` are intentionally never used.
 - **Phone volume & mute:** Adjusts phone media volume via MPRIS `Volume` (with ADB `cmd media_session volume --stream 3` fallback). Default step is `4%` (matches 1 discrete step on Pixel's 0–25 scale). Mute/Unmute restores the exact previous volume.
 - **In-panel media controls:** Now-playing title/artist, debounced seek bar (`SetPosition`, disabled when `CanSeek` is false), Previous / Skip back / Play-Pause / Skip forward / Next buttons, discrete volume `-` / `Mute` / `+` buttons, skip length (`5s`–`60s`), volume step (`4%`–`20%`), and a live log.
+- **Send to phone (`send_to_phone.py`):** Lists video files recursively from a configurable folder (default `~/Videos`, newest first). Checks phone free space before pushing via `adb push` to `/sdcard/Movies/` with live progress and cancel (deleting partial files on failure or cancel), supports optional **Play after sending** with the right MIME type (`.mp4`, `.mkv`, `.webm`, etc.), falls back to KDE Connect sharing without auto-play when ADB isn't connected, and includes **Open copied link on phone** (`http`/`https` only). Media buttons keep working during transfers.
 - **Minimal background work:** No polling loop when disabled or when the Quick Access Menu is closed. Progress interpolation (`1s`) and sync (`3s`) run only while the panel is open.
 - **Customizable back-button gestures:** Supports single presses, cross-hand chords (hold a modifier and tap another grip repeatedly), long presses (`≥ 450 ms`), and double taps (`≤ 280 ms`) across all 8 actions, with automatic swap on conflict and a `Reset defaults` button.
 
@@ -92,7 +93,8 @@ phone-media-controller/
 ├── LICENSE
 ├── main.py
 ├── package.json
-└── plugin.json
+├── plugin.json
+└── send_to_phone.py
 ```
 
 Install via Decky's **Settings → Developer → Install Plugin from ZIP**, or copy into `~/homebrew/plugins/` and restart `plugin_loader`:

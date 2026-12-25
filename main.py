@@ -6,10 +6,17 @@ import os
 import re
 import shutil
 import signal
+import sys
 import time
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import decky
+
+_PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+if _PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, _PLUGIN_DIR)
+
+from send_to_phone import SendToPhoneManager
 
 SETTINGS_FILE = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
 DEFAULT_SKIP_SECONDS = 10
@@ -277,6 +284,23 @@ class Plugin:
 
         self._cached_mpris_svc: Optional[str] = None
         self._seek_noop_players: set[str] = set()
+        self.sender = SendToPhoneManager(
+            user_home=decky.DECKY_USER_HOME or os.environ.get("HOME", "/home/deck"),
+            find_adb=self._find_adb,
+            get_adb_device=self._get_adb_device,
+            list_paired_phones=self._list_paired_phones,
+            is_kdeconnect_on_bus=self._is_kdeconnect_on_bus,
+            run_cmd=self._run_cmd,
+            user_env=self._user_env,
+            log=self._log,
+            emit_send_state=self._emit_send_state,
+        )
+
+    async def _emit_send_state(self, state: Dict[str, Any]) -> None:
+        try:
+            await decky.emit("pmc_send_state", state)
+        except Exception:
+            decky.logger.exception("Failed to emit pmc_send_state")
 
     def _find_adb(self) -> Optional[str]:
         found = shutil.which("adb")
@@ -356,6 +380,10 @@ class Plugin:
                 self.volume_step = max(MIN_VOLUME_STEP, min(MAX_VOLUME_STEP, raw_vol))
                 if "bindings" in data:
                     self.bindings = _sanitize_bindings(data["bindings"])
+                if isinstance(data.get("videos_folder"), str):
+                    self.sender.set_folder(data["videos_folder"])
+                if "play_after_send" in data:
+                    self.sender.set_play_after_send(bool(data["play_after_send"]))
         except Exception as exc:
             self._add_log("warn", f"Could not load settings: {exc}")
 
@@ -369,6 +397,8 @@ class Plugin:
                         "skip_seconds": self.skip_seconds,
                         "volume_step": self.volume_step,
                         "bindings": dict(self.bindings),
+                        "videos_folder": self.sender.videos_folder,
+                        "play_after_send": self.sender.play_after_send,
                     },
                     f,
                     indent=2,
@@ -442,6 +472,64 @@ class Plugin:
             if len(parts) >= 2 and parts[1] == "device":
                 return parts[0]
         return None
+
+    async def _is_other_kdeconnect_running(self) -> bool:
+        if await self._is_kdeconnect_on_bus():
+            return False
+        rc, out, _ = await self._run_cmd(["pgrep", "-x", "kdeconnectd"], timeout=2.0, use_user_env=False)
+        return rc == 0 and bool(out.strip())
+
+    async def _connect_adb_mdns(self) -> Optional[str]:
+        adb = self._find_adb()
+        if not adb:
+            return None
+        dev = await self._get_adb_device()
+        if dev:
+            return dev
+        rc, out, _ = await self._run_cmd([adb, "mdns", "services"], timeout=4.0, use_user_env=True)
+        if rc != 0:
+            return None
+        for line in out.splitlines():
+            if "_adb-tls-connect._tcp" in line:
+                parts = line.strip().split()
+                if parts:
+                    endpoint = parts[-1]
+                    if ":" in endpoint:
+                        await self._run_cmd(
+                            [adb, "connect", endpoint], timeout=5.0, use_user_env=True
+                        )
+                        dev = await self._get_adb_device()
+                        if dev:
+                            return dev
+        return None
+
+    async def reconnect_phone(self) -> Dict[str, Any]:
+        if not self.enabled:
+            return self._snapshot()
+
+        if not await self._is_kdeconnect_on_bus():
+            if await self._is_other_kdeconnect_running():
+                await self._log(
+                    "info", "Taking over kdeconnectd from another session (port 1716)..."
+                )
+                await self._run_cmd(["pkill", "-x", "kdeconnectd"], timeout=2.5, use_user_env=False)
+                await asyncio.sleep(0.6)
+            await self._start_kdeconnect()
+            await asyncio.sleep(0.8)
+
+        if await self._is_kdeconnect_on_bus():
+            await self._run_cmd(["kdeconnect-cli", "--refresh"], timeout=4.0, use_user_env=True)
+
+        adb_dev = await self._connect_adb_mdns()
+        if adb_dev:
+            await self._log("info", "ADB connected")
+
+        await self._refresh_status()
+        if self._cached_mpris_svc:
+            await self._log("info", f"Reconnected: {self.phone_status}")
+        else:
+            await self._log("info", f"Reconnect complete: {self.phone_status}")
+        return self._snapshot()
 
     async def _is_kdeconnect_on_bus(self) -> bool:
         rc, out, _ = await self._gdbus_call(
@@ -849,7 +937,10 @@ class Plugin:
                     self._add_log("error", f"kdeconnectd exited: {self._kdeconnect_stderr[-1][:140]}")
                 self._kdeconnect_proc = None
                 self._started_kdeconnect = False
-            self.phone_status = "KDE Connect unavailable"
+            if await self._is_other_kdeconnect_running():
+                self.phone_status = "KDE Connect busy (other session — tap Reconnect)"
+            else:
+                self.phone_status = "KDE Connect unavailable (tap Reconnect)"
             self.phone_name = None
             self.player_name = None
             self.volume_percent = None
@@ -1340,6 +1431,35 @@ class Plugin:
         safe_level = level if level in ("info", "warn", "error") else "info"
         await self._log(safe_level, str(msg)[:200])
 
+    async def get_send_state(self) -> Dict[str, Any]:
+        return {
+            **self.sender.snapshot(),
+            "videos": self.sender.get_videos(),
+        }
+
+    async def set_videos_folder(self, folder: str) -> Dict[str, Any]:
+        self.sender.set_folder(folder)
+        self._save_settings()
+        await self._log("info", f"Videos folder set to {self.sender.videos_folder}")
+        return await self.get_send_state()
+
+    async def set_play_after_send(self, enabled: bool) -> Dict[str, Any]:
+        self.sender.set_play_after_send(enabled)
+        self._save_settings()
+        return await self.get_send_state()
+
+    async def send_video(self, path: str) -> Dict[str, Any]:
+        snap = await self.sender.start_send_video(path)
+        return {**snap, "videos": self.sender.get_videos()}
+
+    async def cancel_send_video(self) -> Dict[str, Any]:
+        snap = await self.sender.cancel_transfer()
+        return {**snap, "videos": self.sender.get_videos()}
+
+    async def open_copied_link(self, url: Optional[str] = None) -> Dict[str, Any]:
+        snap = await self.sender.open_link(url)
+        return {**snap, "videos": self.sender.get_videos()}
+
     async def _main(self) -> None:
         self.loop = asyncio.get_running_loop()
         self._load_settings()
@@ -1358,9 +1478,11 @@ class Plugin:
     async def _unload(self) -> None:
         if self._seek_flush_task and not self._seek_flush_task.done():
             self._seek_flush_task.cancel()
+        await self.sender.shutdown()
         await self._stop_kdeconnect()
         decky.logger.info("Phone Media Controller unloaded")
 
     async def _uninstall(self) -> None:
+        await self.sender.shutdown()
         await self._stop_kdeconnect()
         decky.logger.info("Phone Media Controller uninstalled")

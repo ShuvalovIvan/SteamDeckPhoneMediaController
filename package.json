@@ -1,6 +1,6 @@
 {
   "name": "phone-media-controller",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Decky Loader plugin to control Android phone media from Steam Deck back buttons in Game Mode, using KDE Connect MPRIS with ADB keyevent fallback.",
   "type": "module",
   "scripts": {
