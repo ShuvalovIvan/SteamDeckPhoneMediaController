@@ -4,7 +4,6 @@ import os
 import sys
 import types
 
-# Minimal mock for decky module
 decky = types.ModuleType("decky")
 decky.DECKY_PLUGIN_SETTINGS_DIR = "/tmp/pmc_test_settings"
 decky.DECKY_USER_HOME = "/home/deck"
@@ -23,16 +22,13 @@ import main as m  # noqa: E402
 
 
 def test_gdbus_parsers():
-    # Single-quoted
     assert m._parse_gdbus_string("(<'Pixel 9'>,)") == "Pixel 9"
     assert m._parse_gdbus_string("(<'It\\'s playing'>,)") == "It's playing"
-    # Double-quoted (e.g. GVariant output when string contains apostrophe)
     assert m._parse_gdbus_string('(<"Ivan\'s Pixel">,)') == "Ivan's Pixel"
     assert m._parse_gdbus_string('(<"A \\"quoted\\" phone">,)') == 'A "quoted" phone'
     assert m._parse_gdbus_string("(<'back\\\\slash'>,)") == "back\\slash"
     assert m._parse_gdbus_string("()") is None
 
-    # Lists: single, double, mixed, escaped, empty
     assert m._parse_gdbus_string_list("(['a', 'b', 'c'],)") == ["a", "b", "c"]
     assert m._parse_gdbus_string_list('(["Ivan\'s Pixel", \'Normal\'],)') == [
         "Ivan's Pixel",
@@ -45,7 +41,6 @@ def test_gdbus_parsers():
     ]
     assert m._parse_gdbus_string_list("(@as [],)") == []
 
-    # Metadata helpers
     meta = (
         "({'Metadata': <{'xesam:title': <\"Ivan's Video\">, "
         "'xesam:artist': <[\"Bob's Band\", 'Guest']>}>},)"
@@ -53,7 +48,6 @@ def test_gdbus_parsers():
     assert m._parse_gdbus_meta_string(meta, "xesam:title") == "Ivan's Video"
     assert m._parse_gdbus_meta_artist(meta) == "Bob's Band, Guest"
 
-    # ADB foreground app / file-manager detection
     app, is_fm = m._parse_adb_foreground_app(
         "mCurrentFocus=Window{600d171 u0 com.google.android.apps.nbu.files/com.google.android.apps.nbu.files.documentbrowser.filepreview.FilePreviewActivity}"
     )
@@ -69,28 +63,23 @@ async def test_prefer_playing_and_no_adb_when_disabled():
     p = m.Plugin()
     p.loop = asyncio.get_running_loop()
 
-    # Item (7): Never call adb while disabled
-    p.enabled = False
+    # Never call adb while disabled
+    p.adb.enabled = False
     adb_calls = []
 
     async def fake_adb_device():
         adb_calls.append("called")
         return "FAKE"
 
-    p._get_adb_device = fake_adb_device
-    p._find_adb = lambda: "/usr/bin/adb"
-
-    async def fake_is_on_bus():
-        return False
-
-    p._is_kdeconnect_on_bus = fake_is_on_bus
-    await p._refresh_status()
+    p.adb.get_device = fake_adb_device
+    p.adb.find_adb = lambda: "/usr/bin/adb"
+    await p._refresh_enabled_transports()
     assert adb_calls == [], f"adb must not be called while disabled: {adb_calls}"
-    assert p.adb_device is None
+    assert p.adb.device_serial is None
     print("TEST_7_NO_ADB_WHEN_DISABLED_PASSED")
 
-    # Item (6): Prefer Playing MPRIS player over Paused player
-    p.enabled = True
+    # Prefer Playing MPRIS player over Paused player
+    p.kc.enabled = True
     phones = [{"id": "dev1", "name": "Ivan's Pixel", "reachable": True}]
 
     async def fake_list_svcs():
@@ -110,9 +99,9 @@ async def test_prefer_playing_and_no_adb_when_disabled():
             return (0, "(<'Playing'>,)", "")
         return (0, "()", "")
 
-    p._list_mpris_services = fake_list_svcs
-    p._gdbus_call = fake_gdbus
-    svc, phone, player = await p._find_phone_mpris(phones)
+    p.kc.list_mpris_services = fake_list_svcs
+    p.kc._gdbus_call = fake_gdbus
+    svc, phone, player = await p.kc.find_phone_mpris(phones)
     assert svc == "org.mpris.MediaPlayer2.kdeconnect.mpris_playing", svc
     assert phone == "Ivan's Pixel"
     assert player == "YouTube"
@@ -132,10 +121,11 @@ async def test_prefer_playing_and_no_adb_when_disabled():
         ran_cmds.append(args)
         return (0, "", "")
 
-    p._find_phone_mpris = no_mpris
-    p._get_adb_device = online_adb
-    p._run_cmd = fake_run
-    await p._execute_simple_mpris("PlayPause", "PlayPause")
+    p.kc.find_phone_mpris = no_mpris
+    p.adb.enabled = True
+    p.adb.get_device = online_adb
+    p.adb._run_cmd = fake_run
+    await p._run_fallback_action("playPause", "play_pause")
     assert ran_cmds == [["/usr/bin/adb", "-s", "SER1", "shell", "input", "keyevent", "85"]], ran_cmds
     print("TEST_PLAY_PAUSE_ADB_FALLBACK_PASSED")
 

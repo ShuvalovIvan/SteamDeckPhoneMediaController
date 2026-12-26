@@ -470,13 +470,16 @@ class KDEConnectSessionResolver:
             if respect_backoff and time.monotonic() < self._next_retry_at:
                 return None
 
+            if not self._enabled:
+                return None
             started = await self._start_own_daemon()
             if started is None:
                 delay = self._next_backoff()
                 await self._log("warn", f"Will retry starting kdeconnectd in {delay:.0f}s")
                 return None
 
-            self._backoff_attempt = 0
+            # Backoff is only reset once a daemon has stayed up (see _monitor_own_proc), so a
+            # crash loop slows down instead of restarting every second.
             self._next_retry_at = 0.0
             await self._set_active_session(started)
             if had_session or force_refresh:
@@ -519,5 +522,12 @@ class KDEConnectSessionResolver:
             except asyncio.CancelledError:
                 pass
         self._check_task = None
-        await self._stop_own_proc()
-        await self._set_active_session(None)
+        # Wait for a resolve() in progress: it may be about to start a daemon.
+        async with self._resolve_lock:
+            await self._stop_own_proc()
+            await self._set_active_session(None)
+
+    async def refresh_devices(self) -> None:
+        """Ask the active daemon to look for phones that dropped off."""
+        if self._enabled and self.active_session is not None:
+            await self._refresh_cli_fn(self.active_session)

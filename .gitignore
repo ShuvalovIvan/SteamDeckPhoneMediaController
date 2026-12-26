@@ -57,3 +57,6 @@ cli/*
 cli/decky
 
 .direnv/
+
+# Local design docs / scratch diagrams
+docs/

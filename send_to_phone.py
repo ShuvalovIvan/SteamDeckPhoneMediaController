@@ -86,9 +86,10 @@ def build_file_uri(remote_path: str) -> str:
 
 def build_adb_view_video_cmd(remote_path: str, mime_type: str) -> str:
     uri = build_file_uri(remote_path)
+    # Without clear-task, VLC keeps showing the video it already has open.
     return (
         "am start -a android.intent.action.VIEW "
-        f"-d {shlex.quote(uri)} -t {shlex.quote(mime_type)}"
+        f"-d {shlex.quote(uri)} -t {shlex.quote(mime_type)} --activity-clear-task"
     )
 
 
@@ -207,6 +208,7 @@ class SendToPhoneManager:
         self._transfer_task: Optional[asyncio.Task[None]] = None
         self._active_proc: Optional[asyncio.subprocess.Process] = None
         self._cancel_requested: bool = False
+        self._starting_transfer: bool = False
 
     def snapshot(self) -> Dict[str, Any]:
         return {
@@ -376,11 +378,20 @@ class SendToPhoneManager:
             except OSError:
                 pass
 
+    async def _share_after_adb_failure(self, local_path: str) -> bool:
+        """After a failed (not cancelled) ADB copy, share over KDE Connect if we can."""
+        dev_id = await self._pick_kdeconnect_phone_id()
+        if not dev_id or self._cancel_requested:
+            return False
+        await self._run_kdeconnect_transfer(dev_id, local_path, reason="ADB copy failed")
+        return True
+
     async def _run_adb_transfer(
         self, adb: str, serial: str, local_path: str, file_size: int
     ) -> None:
         filename = os.path.basename(local_path)
         remote_path = build_remote_video_path(filename)
+        tmp_remote_path = f"{PHONE_MOVIES_DIR}/.{os.path.basename(remote_path)}.pmc_part"
         self.transport = "adb"
         self.active_file = filename
         self.status = "checking"
@@ -410,18 +421,22 @@ class SendToPhoneManager:
         await self._emit()
 
         try:
-            rc, tail = await self._push_via_adb_with_progress(adb, serial, local_path, remote_path)
+            rc, tail = await self._push_via_adb_with_progress(
+                adb, serial, local_path, tmp_remote_path
+            )
         except Exception as exc:
-            await self._delete_remote_partial(adb, serial, remote_path)
+            await self._delete_remote_partial(adb, serial, tmp_remote_path)
+            await self._log("error", f"Transfer failed ({exc}); deleted partial file")
+            if await self._share_after_adb_failure(local_path):
+                return
             self.status = "error"
             self.message = f"Transfer failed: {exc}"
             self.progress_percent = None
-            await self._log("error", f"Transfer failed ({exc}); deleted partial file")
             await self._emit()
             return
 
         if self._cancel_requested:
-            await self._delete_remote_partial(adb, serial, remote_path)
+            await self._delete_remote_partial(adb, serial, tmp_remote_path)
             self.status = "cancelled"
             self.message = "Cancelled (partial file deleted)"
             self.progress_percent = None
@@ -430,12 +445,30 @@ class SendToPhoneManager:
             return
 
         if rc != 0:
-            await self._delete_remote_partial(adb, serial, remote_path)
+            await self._delete_remote_partial(adb, serial, tmp_remote_path)
             short = tail.splitlines()[-1][:140] if tail else f"exit {rc}"
+            await self._log("error", f"ADB push failed ({short}); deleted partial {filename}")
+            if await self._share_after_adb_failure(local_path):
+                return
             self.status = "error"
             self.message = f"ADB push failed ({short})"
             self.progress_percent = None
-            await self._log("error", f"ADB push failed ({short}); deleted partial {filename}")
+            await self._emit()
+            return
+
+        mv_cmd = f"mv -f {shlex.quote(tmp_remote_path)} {shlex.quote(remote_path)}"
+        mrc, _, merr = await self._run_cmd(
+            [adb, "-s", serial, "shell", mv_cmd],
+            timeout=5.0,
+            use_user_env=True,
+        )
+        if mrc != 0:
+            await self._delete_remote_partial(adb, serial, tmp_remote_path)
+            short = merr or f"exit {mrc}"
+            self.status = "error"
+            self.message = f"Could not finalize file ({short})"
+            self.progress_percent = None
+            await self._log("error", f"ADB finalize failed ({short}); deleted partial {filename}")
             await self._emit()
             return
 
@@ -465,14 +498,16 @@ class SendToPhoneManager:
 
         await self._emit()
 
-    async def _run_kdeconnect_transfer(self, dev_id: str, local_path: str) -> None:
+    async def _run_kdeconnect_transfer(
+        self, dev_id: str, local_path: str, reason: str = "ADB not connected"
+    ) -> None:
         filename = os.path.basename(local_path)
         self.transport = "kdeconnect"
         self.active_file = filename
         self.status = "sending"
         self.progress_percent = None
         self.message = f"Sending {filename} via KDE Connect..."
-        await self._log("info", f"ADB not connected; sharing {filename} via KDE Connect")
+        await self._log("info", f"{reason}; sharing {filename} via KDE Connect")
         await self._emit()
 
         try:
@@ -521,7 +556,7 @@ class SendToPhoneManager:
         await self._emit()
 
     async def start_send_video(self, path: str) -> Dict[str, Any]:
-        if self._transfer_task and not self._transfer_task.done():
+        if self._starting_transfer or (self._transfer_task and not self._transfer_task.done()):
             return self.snapshot()
 
         if not isinstance(path, str) or not path:
@@ -560,30 +595,34 @@ class SendToPhoneManager:
             await self._emit()
             return self.snapshot()
 
-        self._cancel_requested = False
-        adb = self._find_adb()
-        serial = await self._get_adb_device() if adb else None
-        loop = asyncio.get_running_loop()
+        self._starting_transfer = True
+        try:
+            self._cancel_requested = False
+            adb = self._find_adb()
+            serial = await self._get_adb_device() if adb else None
+            loop = asyncio.get_running_loop()
 
-        if adb and serial:
-            self._transfer_task = loop.create_task(
-                self._run_adb_transfer(adb, serial, real_path, file_size)
-            )
+            if adb and serial:
+                self._transfer_task = loop.create_task(
+                    self._run_adb_transfer(adb, serial, real_path, file_size)
+                )
+                return self.snapshot()
+
+            dev_id = await self._pick_kdeconnect_phone_id()
+            if dev_id:
+                self._transfer_task = loop.create_task(
+                    self._run_kdeconnect_transfer(dev_id, real_path)
+                )
+                return self.snapshot()
+
+            self.status = "error"
+            self.message = "Neither ADB nor KDE Connect phone is connected"
+            self.progress_percent = None
+            await self._log("warn", "Send failed: no ADB device or reachable KDE Connect phone")
+            await self._emit()
             return self.snapshot()
-
-        dev_id = await self._pick_kdeconnect_phone_id()
-        if dev_id:
-            self._transfer_task = loop.create_task(
-                self._run_kdeconnect_transfer(dev_id, real_path)
-            )
-            return self.snapshot()
-
-        self.status = "error"
-        self.message = "Neither ADB nor KDE Connect phone is connected"
-        self.progress_percent = None
-        await self._log("warn", "Send failed: no ADB device or reachable KDE Connect phone")
-        await self._emit()
-        return self.snapshot()
+        finally:
+            self._starting_transfer = False
 
     async def cancel_transfer(self) -> Dict[str, Any]:
         if not self._transfer_task or self._transfer_task.done():
@@ -613,18 +652,28 @@ class SendToPhoneManager:
             pass
         return self.snapshot()
 
+    async def _finish_open_link(
+        self, busy: bool, status: str, message: str, transport: Optional[str] = None, level: str = "info", log_msg: Optional[str] = None
+    ) -> Dict[str, Any]:
+        if not busy:
+            self.status = status
+            self.message = message
+            if transport is not None:
+                self.transport = transport
+        await self._log(level, log_msg or message)
+        await self._emit()
+        return self.snapshot()
+
     async def open_link(self, raw_url: Optional[str] = None) -> Dict[str, Any]:
+        busy = bool(self._transfer_task and not self._transfer_task.done())
         candidate = raw_url
         if not candidate or not candidate.strip():
             candidate = await self.read_clipboard_fallback()
 
         url, err = validate_http_url(candidate or "")
         if err or not url:
-            self.status = "error"
-            self.message = err or "Clipboard does not contain an http/https link"
-            await self._log("warn", f"Open link rejected: {self.message}")
-            await self._emit()
-            return self.snapshot()
+            msg = err or "Clipboard does not contain an http/https link"
+            return await self._finish_open_link(busy, "error", msg, level="warn", log_msg=f"Open link rejected: {msg}")
 
         adb = self._find_adb()
         serial = await self._get_adb_device() if adb else None
@@ -636,12 +685,9 @@ class SendToPhoneManager:
                 use_user_env=True,
             )
             if rc == 0:
-                self.status = "done"
-                self.message = "Opened link on phone"
-                self.transport = "adb"
-                await self._log("info", f"Opened link on phone via ADB: {url[:100]}")
-                await self._emit()
-                return self.snapshot()
+                return await self._finish_open_link(
+                    busy, "done", "Opened link on phone", transport="adb", log_msg=f"Opened link on phone via ADB: {url[:100]}"
+                )
             await self._log("warn", f"ADB open link failed ({call_err or f'exit {rc}'}), trying KDE Connect")
 
         dev_id = await self._pick_kdeconnect_phone_id()
@@ -652,23 +698,19 @@ class SendToPhoneManager:
                 use_user_env=True,
             )
             if rc == 0:
-                self.status = "done"
-                self.message = "Opened link via KDE Connect"
-                self.transport = "kdeconnect"
-                await self._log("info", f"Shared link via KDE Connect: {url[:100]}")
-                await self._emit()
-                return self.snapshot()
-            self.status = "error"
-            self.message = f"Failed to open link ({call_err or f'exit {rc}'})"
-            await self._log("error", self.message)
-            await self._emit()
-            return self.snapshot()
+                return await self._finish_open_link(
+                    busy, "done", "Opened link via KDE Connect", transport="kdeconnect", log_msg=f"Shared link via KDE Connect: {url[:100]}"
+                )
+            msg = f"Failed to open link ({call_err or f'exit {rc}'})"
+            return await self._finish_open_link(busy, "error", msg, level="error")
 
-        self.status = "error"
-        self.message = "Neither ADB nor KDE Connect phone is connected"
-        await self._log("warn", "Open link failed: no ADB device or reachable KDE Connect phone")
-        await self._emit()
-        return self.snapshot()
+        return await self._finish_open_link(
+            busy,
+            "error",
+            "Neither ADB nor KDE Connect phone is connected",
+            level="warn",
+            log_msg="Open link failed: no ADB device or reachable KDE Connect phone",
+        )
 
     async def shutdown(self) -> None:
         if self._transfer_task and not self._transfer_task.done():

@@ -4,8 +4,8 @@
   "flags": [],
   "api_version": 1,
   "publish": {
-    "tags": ["media", "kdeconnect", "controller"],
-    "description": "Control paired Android phone media in Game Mode using customizable Steam Deck back-button gestures and an in-panel player via KDE Connect MPRIS with ADB keyevent fallback.",
+    "tags": ["media", "bluetooth", "kdeconnect", "controller"],
+    "description": "Control paired Android phone media in Game Mode using customizable Steam Deck back-button gestures and an in-panel player with independent Bluetooth, KDE Connect, and ADB switches.",
     "image": "https://raw.githubusercontent.com/ShuvalovIvan/SteamDeckPhoneMediaController/main/assets/panel.jpg"
   }
 }

@@ -14,15 +14,36 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for S
 
 ## Features
 
+- **Master `Enabled` switch + three method switches (v0.3.0):**
+  - Keep a master **Enabled** toggle to turn the whole plugin on/off while remembering which methods you prefer.
+  - Toggle **Use Bluetooth** (off by default), **Use KDE Connect**, and **Use ADB** separately. These control which methods this plugin uses (not SteamOS's own radios). Disabled methods are never contacted, started, or used as fallbacks.
+  - Media actions use the first enabled method that works: **KDE Connect → Bluetooth → ADB**. Volume and mute use **Bluetooth → KDE Connect → ADB**.
+  - The panel shows each method's status, which method is currently **In use**, and disables unsupported controls with a short reason.
+  - Upgrading from earlier versions migrates your previous `enabled` state to KDE Connect and ADB while keeping Bluetooth off.
+- **Bluetooth control (`bluetooth_transport.py`, BlueZ D-Bus signals):**
+  - Uses `org.bluez.MediaPlayer1` for play/pause, title, artist, duration, and an approximate seek slider (no polling for media state; driven by `gdbus monitor --system --dest org.bluez`).
+  - **Paused-burst seeking:** AVRCP has no absolute seek, so the slider sends skip presses. Rapid presses during playback can hang VLC for Android's audio output (its media session keeps claiming "playing"), so the plugin pauses, sends all presses at `80ms` spacing, plays again, then re-reads the real position and corrects it if needed. The step size is measured with one press the first time and shown as `~Xs/step`. A new drag, skip, or Play/Pause press cancels it. Rapid back-button skips are grouped the same way: audio pauses briefly and resumes about `0.7s` after the last press.
+  - Warns in the panel if no audio comes back after seeking. Bluetooth can't restart a hung player without losing the video, so close and reopen it on the phone.
+  - Uses AVRCP `Press` byte `73` (forward) and `72` (back) for skips (~10s each). Never uses `FastForward`, `Rewind`, `Next`, or `Previous` for skips.
+  - Cross-checks BlueZ's `Status` with whether audio is actually streaming, because Android may never report a pause over Bluetooth. This keeps `Play` / `Pause` from getting stuck.
+  - Controls volume through `org.bluez.MediaTransport1.Volume` (`uint16`, `0–127`).
+  - Includes an always-visible **Phone audio** toggle (`Device1.Connect` / `Device1.Disconnect`) so you can route phone audio to/from the Deck independently of whether **Use Bluetooth** is handling media controls (for example, controlling with **KDE Connect** while listening through the Deck). Turning **Enabled** or **Use Bluetooth** off never drops your audio. Re-discovers changing object paths via `GetManagedObjects` (ignoring `/NowPlaying` and `/Filesystem`, and controlling only phones).
+  - Hides Bluetooth MAC addresses from the panel and log.
+  - > **Audio note:** Bluetooth media controls only exist while Bluetooth audio is connected, so phone audio will play through the Steam Deck.
 - **Event-driven back buttons (no polling):** Uses Steam's `SteamInputManager.StartControllerStateFlow` and `RegisterForNotifyButtonStateChanged` notifications (dynamically located from Steam's loaded JS chunks — no hardcoded chunk hash).
-- **KDE Connect over the user D-Bus session:** Starts `/usr/bin/kdeconnectd --replace` with `QT_QPA_PLATFORM=offscreen` on `/run/user/<uid>/bus` only while the plugin toggle is enabled, and stops only the process it launched when turned off or unloaded.
-- **Smart seeking:**
-  - Rapid repeat presses add up into a single jump (e.g., three quick presses at 10s = `+30s`; opposite presses cancel out).
-  - Tries relative MPRIS `Seek` first, verifies playback `Position` actually moved, and automatically switches to MPRIS `SetPosition` for players like YouTube on Android that silently ignore relative `Seek` (cached per player for instant follow-up presses).
-  - Falls back to ADB keyevents `21` (back) and `22` (forward) if MPRIS seeking fails or `CanSeek` is false. Keyevents `89` and `90` are intentionally never used.
-- **Phone volume & mute:** Adjusts phone media volume via MPRIS `Volume` (with ADB `cmd media_session volume --stream 3` fallback). Default step is `4%` (matches 1 discrete step on Pixel's 0–25 scale). Mute/Unmute restores the exact previous volume.
-- **In-panel media controls:** Now-playing title/artist, debounced seek bar (`SetPosition`, disabled when `CanSeek` is false), Previous / Skip back / Play-Pause / Skip forward / Next buttons, discrete volume `-` / `Mute` / `+` buttons, skip length (`5s`–`60s`), volume step (`4%`–`20%`), and a live log.
-- **Send to phone (`send_to_phone.py`):** Lists video files recursively from a configurable folder (default `~/Videos`, newest first). Checks phone free space before pushing via `adb push` to `/sdcard/Movies/` with live progress and cancel (deleting partial files on failure or cancel), supports optional **Play after sending** with the right MIME type (`.mp4`, `.mkv`, `.webm`, etc.), falls back to KDE Connect sharing without auto-play when ADB isn't connected, and includes **Open copied link on phone** (`http`/`https` only). Media buttons keep working during transfers.
+- **Shared KDE Connect daemon (`kdeconnect_session.py`, `kdeconnect_transport.py`):** Finds and shares an existing user `kdeconnectd` session (preferring Nested Desktop's when several run), starts its own only if none responds, switches automatically when another appears, and only ever stops the process it started (never runs `pkill`). Strictly controls paired phones only — never a computer's media.
+- **Sequential smart skipping:**
+  - Skip presses that arrive while another is running are added up; KDE Connect gets them as one jump.
+  - After a Bluetooth skip, compares playback `Position` with normal playback and only falls back to the next enabled method if it clearly didn't move (slow/missing updates never double-skip).
+  - Over KDE Connect, jumps with `SetPosition`, because VLC and YouTube on Android silently ignore the relative `Seek`. Pings the phone first, since KDE Connect accepts commands for a phone that has just dropped off Wi-Fi.
+  - Play/Pause over KDE Connect is confirmed by the phone. If it isn't, the next method asks for the same state instead of toggling. Other commands that time out are not repeated, so they can't run twice.
+  - Some apps, such as YouTube, ignore Bluetooth skips. After two ignored skips, Bluetooth is not tried again on that track.
+  - Falls back to ADB keyevents `21` (back) and `22` (forward) if enabled (`85` for play/pause, or `126`/`127` after another method tried). Doesn't skip while a home screen or file list is open. Keyevents `89` and `90` are intentionally never used.
+  - If no enabled method can skip, tells you which method(s) didn't work (e.g., **"This app doesn't support skipping over Bluetooth. Try turning on Use KDE Connect or Use ADB."**).
+- **Phone volume & mute:** Uses the first enabled method supporting volume (Bluetooth `MediaTransport1.Volume` → KDE Connect MPRIS `Volume` → ADB `cmd media_session volume --stream 3`). Default step is `4%`. Mute/Unmute restores the previous volume.
+- **In-panel media controls:** Now-playing title/artist, Previous / Skip back / Play-Pause / Skip forward / Next buttons, discrete volume `-` / `Mute` / `+` buttons, volume step (`4%`–`20%`), and a collapsible live log. Exact draggable seeking (`SetPosition`) and **Skip length** (`5s`–`60s`) appear when KDE Connect is handling them; on Bluetooth alone, the seek slider is approximate (lands within about one skip step). Non-seekable players show a compact read-only progress bar.
+- **Send to phone (`send_to_phone.py`):** Lists video files recursively from a configurable folder (default `~/Videos`, newest first). Checks phone free space before pushing via `adb push` to `/sdcard/Movies/` with live progress and cancel (deleting partial files on failure or cancel), supports optional **Play after sending** with the right MIME type (`.mp4`, `.mkv`, `.webm`, etc.), falls back to KDE Connect sharing without auto-play when ADB isn't connected or the copy fails, and includes **Open copied link on phone** (`http`/`https` only). Media buttons keep working during transfers.
+- **Play from phone (`phone_library.py`):** Lists the videos already on the phone, grouped by folder with the newest first, and plays the one you pick. Opens in VLC if it's installed, otherwise in the phone's own choice of player. Needs ADB. If the phone is locked, it asks you to unlock it.
 - **Minimal background work:** No polling loop when disabled or when the Quick Access Menu is closed. Progress interpolation (`1s`) and sync (`3s`) run only while the panel is open.
 - **Customizable back-button gestures:** Supports single presses, cross-hand chords (hold a modifier and tap another grip repeatedly), long presses (`≥ 450 ms`), and double taps (`≤ 280 ms`) across all 8 actions, with automatic swap on conflict and a `Reset defaults` button.
 
@@ -49,12 +70,17 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for S
 
 ## Setup
 
-### 1. Pair your phone with KDE Connect
+### 1. Optional: Use Bluetooth (default off)
+1. Pair your Android phone with your Steam Deck in SteamOS Bluetooth settings.
+2. Turn on **Use Bluetooth** in the plugin panel (this only lets the plugin use Bluetooth; your Deck pairing stays intact when turned off).
+3. Use the **Phone audio** toggle to connect or disconnect your paired phone's audio. Controls work only while Bluetooth audio is connected, which plays phone audio through the Steam Deck.
+
+### 2. KDE Connect
 1. Install **KDE Connect** on your Android phone and on Steam Deck (already included in SteamOS).
 2. Pair your phone with your Steam Deck in Desktop Mode (and grant notification/media permissions on Android).
-3. Close any nested-desktop `kdeconnect-app` window when using Game Mode so it doesn't bind port `1716` on a separate D-Bus session.
+3. The plugin automatically shares an existing `kdeconnectd` session (including Nested Desktop's) instead of starting a conflicting duplicate.
 
-### 2. Optional: Enable ADB fallback (Wireless Debugging)
+### 3. Optional: Enable ADB (Wireless Debugging)
 You only need ADB if you want the keyevent `21`/`22` fallback when MPRIS seeking fails:
 1. Install Google's Android `platform-tools` in user space (survives SteamOS updates):
    ```bash
@@ -87,15 +113,21 @@ Create a zip with a single top-level folder containing `plugin.json`, `package.j
 
 ```text
 phone-media-controller/
+├── adb_transport.py
+├── bluetooth_transport.py
 ├── dist/
 │   ├── index.js
 │   └── index.js.map
 ├── kdeconnect_session.py
+├── kdeconnect_transport.py
 ├── LICENSE
 ├── main.py
 ├── package.json
+├── phone_library.py
 ├── plugin.json
-└── send_to_phone.py
+├── README.md
+├── send_to_phone.py
+└── transport_base.py
 ```
 
 Install via Decky's **Settings → Developer → Install Plugin from ZIP**, or copy into `~/homebrew/plugins/` and restart `plugin_loader`:

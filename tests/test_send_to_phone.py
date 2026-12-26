@@ -56,7 +56,7 @@ def test_shell_safety():
     parts = shlex.split(view_cmd)
     assert parts[0:4] == ["am", "start", "-a", "android.intent.action.VIEW"]
     assert parts[4] == "-d" and parts[5].startswith("file:///sdcard/Movies/")
-    assert parts[6:8] == ["-t", "video/x-matroska"]
+    assert parts[6:9] == ["-t", "video/x-matroska", "--activity-clear-task"]
     assert " " not in parts[5] and "'" not in parts[5] and '"' not in parts[5]
 
     rm_cmd = stp.build_adb_rm_cmd(remote)
@@ -160,29 +160,103 @@ async def test_manager_flows():
         await mgr._transfer_task
         assert mgr.status == "error" and "free space" in mgr.message.lower(), mgr.message
 
-        # 2. Failed ADB push deletes partial file
+        # 2. Failed ADB push deletes temp .pmc_part file (never touches existing original!)
         df_avail_kb = 500_000  # ~500 MB free
         push_rc = 1
+        pushed_paths = []
 
         async def fake_push_fail(adb, serial, local_path, remote_path):
+            pushed_paths.append(remote_path)
             return (push_rc, "error: connection lost")
 
         mgr._push_via_adb_with_progress = fake_push_fail
+        real_kde = mgr._run_kdeconnect_transfer
+        shared = []
+
+        async def fake_share(dev_id, path, reason=""):
+            shared.append((dev_id, reason))
+            mgr.status = "done"
+
+        # ...and is shared over KDE Connect instead, but not if the user cancelled.
+        mgr._run_kdeconnect_transfer = fake_share
+        await mgr.start_send_video(vid)
+        await mgr._transfer_task
+        assert shared == [("phone1", "ADB copy failed")] and mgr.status == "done", shared
+
+        async def fake_push_cancel(adb, serial, local_path, remote_path):
+            mgr._cancel_requested = True
+            return (1, "killed")
+
+        mgr._push_via_adb_with_progress = fake_push_cancel
+        await mgr.start_send_video(vid)
+        await mgr._transfer_task
+        assert len(shared) == 1 and mgr.status == "cancelled"
+        mgr._push_via_adb_with_progress = fake_push_fail
+        mgr._run_kdeconnect_transfer = real_kde
+
+        kde_on = False
         cmds.clear()
         await mgr.start_send_video(vid)
         await mgr._transfer_task
+        kde_on = True
         assert mgr.status == "error"
-        assert any("rm -f" in c[-1] for c in cmds), cmds
+        assert pushed_paths[-1].endswith(".pmc_part"), pushed_paths
+        assert any("rm -f" in c[-1] and ".pmc_part" in c[-1] for c in cmds), cmds
 
-        # 3. Successful ADB push + Play after sending uses correct MIME type (.webm)
+        # 3. Successful ADB push moves .pmc_part -> final path + Play after sending uses correct MIME type (.webm)
         push_rc = 0
         mgr.set_play_after_send(True)
         cmds.clear()
         await mgr.start_send_video(vid)
         await mgr._transfer_task
         assert mgr.status == "done"
+        assert any(c[-1].startswith("mv -f ") and ".pmc_part" in c[-1] for c in cmds), cmds
         view_cmds = [c[-1] for c in cmds if "android.intent.action.VIEW" in c[-1]]
         assert len(view_cmds) == 1 and "video/webm" in view_cmds[0], view_cmds
+
+        # 3b. Open link during active transfer keeps transfer status/progress untouched
+        gate = asyncio.Event()
+
+        async def fake_push_hold(adb, serial, local_path, remote_path):
+            mgr.progress_percent = 42
+            await gate.wait()
+            return (0, "")
+
+        mgr._push_via_adb_with_progress = fake_push_hold
+        mgr.set_play_after_send(False)
+        await mgr.start_send_video(vid)
+        await asyncio.sleep(0)
+        assert mgr.status == "sending"
+        await mgr.open_link("https://example.com/during")
+        assert mgr.status == "sending" and mgr.progress_percent == 42, (mgr.status, mgr.progress_percent)
+        gate.set()
+        await mgr._transfer_task
+
+        # 3c. Double-tap Send during async lookup starts only one transfer
+        lookup_started = asyncio.Event()
+        release_lookup = asyncio.Event()
+        push_calls = 0
+
+        async def slow_adb():
+            lookup_started.set()
+            await release_lookup.wait()
+            return "SERIAL1"
+
+        async def fake_push_count(adb, serial, local_path, remote_path):
+            nonlocal push_calls
+            push_calls += 1
+            return (0, "")
+
+        mgr._get_adb_device = slow_adb
+        mgr._push_via_adb_with_progress = fake_push_count
+        t1 = asyncio.create_task(mgr.start_send_video(vid))
+        await lookup_started.wait()
+        t2 = asyncio.create_task(mgr.start_send_video(vid))
+        release_lookup.set()
+        await asyncio.gather(t1, t2)
+        await mgr._transfer_task
+        assert push_calls == 1, push_calls
+        mgr._get_adb_device = get_adb
 
         # 4. Path outside configured folder rejected
         outside = os.path.join(os.path.dirname(tmp), "outside.mp4")
